@@ -200,4 +200,4 @@ not redistributed here. Inkling 2 Small is released by Thinking Machines under A
 
 Thanks to Thinking Machines for the model and its vLLM image, and to the vLLM and Triton projects.
 
-Write-up: zrresearch.org (coming).
+Write-up: [Inkling 2 Small on Sparks](https://www.zrresearch.org/research/inkling-2-small-on-sparks) (speed, quality, two Sparks, Tess 4.5, and comparisons with other Inkling builds on Sparks).
