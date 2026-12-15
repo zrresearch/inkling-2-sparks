@@ -165,7 +165,7 @@ and comes out of the context cache.
 ## Low-bit builds on TensorFold
 
 Our own EXL3 `mul1` packs of the model (ExLlamaV3), served by Mia AI Lab's
-[Inkling TensorFold recipe](https://github.com/MiaAI-Lab/Inkling-2-Small-DGX-Sparks) v1.2 with our patches 0090-0118.
+[Inkling TensorFold recipe](https://github.com/MiaAI-Lab/Inkling-2-Small-DGX-Sparks) v1.2 with our patches (0090 onward).
 Bits per layer were chosen by measured KL divergence to the source on 16,376 held-out positions (WikiText and Python
 source). Attention is at 6 bits and the output head at 8 in both packs.
 
@@ -179,13 +179,20 @@ source). Attention is at 6 bits and the output head at 8 in both packs.
 | Log-probabilities through the server | WikiText 3.0865 (reference 3.0697, +0.55%) | held-out 2.3765 (offline 2.3736, +0.12%) |
 | Context | 4 x 524,288 tokens | 2 x 262,144 tokens |
 
-- Greedy replies are exact with the prompt cache on (and with drafts on, on two Sparks). With the recipe's defaults the
+- Greedy replies are exact with the prompt cache on (and with drafts on, on two Sparks) next to other plain requests;
+  next to structured-output requests from patch 0122 on (see below). With the recipe's defaults the
   same request could give different replies depending on what the prompt cache held; our patches keep each operation
   on one kernel whatever a call's row count.
 - Our patches also load the 4-bit pack at TP=4, add `prompt_logprobs`/`logprobs`, and run Mia AI Lab's tiled expert
   kernels on the `mul1` codebook (prompts 1.9x faster on four Sparks).
 - Tier 2 (four Sparks): no test differs from our NVFP4 four-Spark build or from Mia AI Lab's two-Spark build at
   p < 0.05; the closest is GPQA against the NVFP4 build, 5 questions to none (p = 0.06).
+- Tier 2 (two Sparks, served build): no test differs from Mia AI Lab's two-Spark build at p < 0.05 (GPQA 89.4 vs
+  87.4, MMLU-Pro 87.3 vs 87.0, AIME 2025 90.0 vs 89.2, IFEval 94.3 vs 93.3, LiveBench coding 75.0 vs 78.1, RULER 78.8
+  vs 76.2).
+- Finding about the engine (base TensorFold path, so the recipe's image too): a structured-output (`json_schema`)
+  request in a draft-verify batch changed the greedy replies of plain requests batched with it, 8 of 8 in our test;
+  our patch 0122 fixes it (8 of 8 the same as alone).
 - Speed: greedy 256-token replies, median of three, cold prompts; a different bench from the tables above.
 
 The packs and the TensorFold recipe folder are not public yet, and the write-up on the site does not yet include these builds.
