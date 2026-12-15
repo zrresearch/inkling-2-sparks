@@ -11,6 +11,9 @@ and adds three decode speed changes.
 A two-Spark build serves the same checkpoint on two Sparks at about 9 tokens/s for one user, by keeping the most-used
 experts in memory and reading the rest from each Spark's NVMe (see [Two Sparks](#two-sparks)).
 
+In December we also built our own low-bit EXL3 packs and served them on Mia AI Lab's TensorFold Inkling stack with
+our patches (see [Low-bit builds on TensorFold](#low-bit-builds-on-tensorfold)).
+
 Model page on Hugging Face: [umzcio/Inkling-2-Small-DGX-Spark](https://huggingface.co/umzcio/Inkling-2-Small-DGX-Spark).
 
 ## Results (four Sparks, tuned build)
@@ -158,6 +161,34 @@ cd two-spark && cp nodes2.conf.example nodes2.conf   # paths, worker address, Ro
 
 `SLOTS` (default 176) sets experts kept per layer; each extra slot costs about 467 MiB per Spark across the 48 layers
 and comes out of the context cache.
+
+## Low-bit builds on TensorFold
+
+Our own EXL3 `mul1` packs of the model (ExLlamaV3), served by Mia AI Lab's
+[Inkling TensorFold recipe](https://github.com/MiaAI-Lab/Inkling-2-Small-DGX-Sparks) v1.2 with our patches 0090-0118.
+Bits per layer were chosen by measured KL divergence to the source on 16,376 held-out positions (WikiText and Python
+source). Attention is at 6 bits and the output head at 8 in both packs.
+
+| | Four Sparks | Two Sparks |
+|---|---|---|
+| Routed experts | 4 bits | 2 bits, 24 layers at 3 (2.51 average) |
+| KL to the source (Mia AI Lab's 2.55-bit pack: 0.0320) | 0.0067 | 0.0243 |
+| Decode, 1 stream (tok/s) | 38.7 | 38.2 / 71.7 / 93.6 (prose / code / counting, DSpark drafts) |
+| Decode, all streams (tok/s, total) | 134.5 (4 streams) | 66.1 / 103.2 / 167.2 (2 streams) |
+| Prompt reading, 8K / 32K (tok/s) | 1,580 / 1,609 | 493 / 506 |
+| Log-probabilities through the server | WikiText 3.0865 (reference 3.0697, +0.55%) | held-out 2.3765 (offline 2.3736, +0.12%) |
+| Context | 4 x 524,288 tokens | 2 x 262,144 tokens |
+
+- Greedy replies are exact with the prompt cache on (and with drafts on, on two Sparks). With the recipe's defaults the
+  same request could give different replies depending on what the prompt cache held; our patches keep each operation
+  on one kernel whatever a call's row count.
+- Our patches also load the 4-bit pack at TP=4, add `prompt_logprobs`/`logprobs`, and run Mia AI Lab's tiled expert
+  kernels on the `mul1` codebook (prompts 1.9x faster on four Sparks).
+- Tier 2 (four Sparks): no test differs from our NVFP4 four-Spark build or from Mia AI Lab's two-Spark build at
+  p < 0.05; the closest is GPQA against the NVFP4 build, 5 questions to none (p = 0.06).
+- Speed: greedy 256-token replies, median of three, cold prompts; a different bench from the tables above.
+
+The packs and the TensorFold recipe folder are not public yet, and the write-up on the site does not yet include these builds.
 
 ## Known faults and their fixes
 
