@@ -190,9 +190,10 @@ source). Attention is at 6 bits and the output head at 8 in both packs.
 - Tier 2 (two Sparks, served build): no test differs from Mia AI Lab's two-Spark build at p < 0.05 (GPQA 89.4 vs
   87.4, MMLU-Pro 87.3 vs 87.0, AIME 2025 90.0 vs 89.2, IFEval 94.3 vs 93.3, LiveBench coding 75.0 vs 78.1, RULER 78.8
   vs 76.2).
-- Finding about the engine (base TensorFold path, so the recipe's image too): a structured-output (`json_schema`)
-  request in a draft-verify batch changed the greedy replies of plain requests batched with it, 8 of 8 in our test;
-  our patch 0122 fixes it (8 of 8 the same as alone).
+- Finding about the engine: a structured-output (`json_schema`) request in a draft-verify batch changed the greedy
+  replies of plain requests batched with it, 8 of 8 in our test on our earlier build; our patch 0122 fixes it (8 of 8
+  the same as alone). The code path is in the base engine, so the recipe's image has the same code; we did not run
+  this test on that image.
 - Speed: greedy 256-token replies, median of three, cold prompts; a different bench from the tables above.
 
 The packs and the TensorFold recipe folder are not public yet, and the write-up on the site does not yet include these builds.
