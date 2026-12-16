@@ -1,0 +1,82 @@
+From 48976aa3f6b66f31f8370075d93b7393664a02d4 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:24:04 -0700
+Subject: [PATCH] 0114 inkling2 docs (Codex on 0113): MUL1_ALL=0 with
+ PROMPT_MUL1=1, mul1 kernel forms, settings bit 6, EXL3_FAST from 128 rows
+
+Codex on 0113: no race, scratch, tile, ring or rank-dispatch defect; TP=2 scratch sizing consistent. Open (not in this
+patch): the new kernels are not registered in TensorFold's CUDA kernel contracts (tests/cuda/contract_*, the launch
+resource records), the default changes logits bits (TensorFold's upstream rule; our fork's choice, measured), and the
+graph harness does not cover multi-row DSpark decode windows (the 2-node run with the drafter covers them live).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig  | 3 ++-
+ zig/src/families/inkling2/experts.zig | 6 ++++--
+ zig/src/platform/environment.zig      | 4 ++--
+ 3 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index c81e4b1..a76782b 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -552,7 +552,8 @@ pub const Engine = struct {
+     }
+ 
+     /// The effective settings every rank must share, for the ready agreement (native.readyDigest): bit 0 PROMPT_DENSE,
+-    /// 1 MIX_PRE, 2 EXPERTS_WIDE, 3 FA2_SLIDING, 4 PROMPT4_FP8, 5 ORDERED_EXCHANGE; bits 8..15 the follow protocol (2: k
++    /// 1 MIX_PRE, 2 EXPERTS_WIDE, 3 FA2_SLIDING, 4 PROMPT4_FP8, 5 ORDERED_EXCHANGE, 6 the mul1 tiled expert kernels at every
++    /// row count; bits 8..15 the follow protocol (2: k
+     /// and the lookahead token, 0100); bits 16.. the prompt pass rows (TF_INKLING2_PROMPT_ROWS).
+     pub fn settingsWord(e: *const Engine) u64 {
+         const ordered = switch (e.exchange) {
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index a1ef8cd..5b22e4e 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -79,7 +79,8 @@ const Fast = struct {
+     }
+ };
+ 
+-/// The 64-member prompt kernels on the mul1 codebook at k2 4, 6, 8 (no 128-member, nb, fused-down or MXFP8 forms).
++/// The 64-member prompt kernels on the mul1 codebook at k2 4, 6, 8, their nb forms (TF_INKLING2_PROMPT_NB) and the
++/// decode-shaped forms (TF_INKLING2_EXL3_DEC_MUL1); no 128-member, fused-down or MXFP8 forms.
+ const Mul1 = struct { gu: [3]cuda.Function, dn: [3]cuda.Function, nb_gu: ?[3]cuda.Function = null, nb_dn: ?[3]cuda.Function = null, dec: ?Dec = null };
+ 
+ /// TF_INKLING2_EXL3_DEC_MUL1 (default 0): calls of up to dec_rows rows on the decode-shaped mul1 kernels (a warp a
+@@ -129,7 +130,8 @@ fn promptWidth(k2: u32) ?usize {
+ pub var prompt_mul1: bool = false;
+ /// TF_INKLING2_EXL3_PROMPT_MUL1_ALL (default 1 since 0113; implies PROMPT_MUL1): mul1 layers take the tiled kernels at
+ /// every row count, decode rows included, so a row's expert sums never depend on its call's rows (the tiled and the
+-/// 16-member grouped kernels differ in their last bits). 0: the 16-member grouped kernels at every row count.
++/// 16-member grouped kernels differ in their last bits). 0: the 16-member grouped kernels below 128 rows, and at every
++/// row count unless TF_INKLING2_EXL3_PROMPT_MUL1=1 (which keeps the tiled kernels from 128 rows).
+ pub var prompt_mul1_all: bool = false;
+ 
+ /// Whether a layer's call of `rows` rows takes the tiled prompt kernels.
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 45a0418..165f205 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -187,7 +187,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DENSE_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: BF16 dense checkpoints load q, k, v, r, gate and o as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and free the bf16 copies; decode on 8-bit rows, prompt GEMMs on a bf16 expansion made a layer ahead; replaces TF_INKLING2_ATTN_FP8; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_HEAD_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: a BF16 checkpoint's head rows load as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and the bf16 copy is freed; the DSpark drafter keeps its own head; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_EXL3_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXL3 mcg experts decode on tf_exl3_grouped_dec_1 and, from 768 rows with uniform 2-4 bit widths, run the 64-member tiled prompt kernels, fp32 sums in another order; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_EXL3_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXL3 mcg experts decode on tf_exl3_grouped_dec_1 and, from 128 rows with uniform 2-4 bit widths, run the 64-member tiled prompt kernels (mul1 packs too: TF_INKLING2_EXL3_PROMPT_MUL1_ALL), fp32 sums in another order; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .inkling2, .kind = .u32, .forms = "2048 or 4096: the most rows one prompt pass takes (the prompt cache keeps states on a 2,048-row grid either way, and a pass stops at a mark the cache wants); unset or blank is 4096 when TF_INKLING2_EXL3_FAST=1 and every layer's EXL3 experts take the tiled prompt kernels, else 2048" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_128", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tiled EXL3 mcg prompt calls of 3,072 rows and more take 128-member items, each expert's weights decoded once per 128 of its rows, the same bits; 0: 64-member items, measured faster on GB10; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PREFILL_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: prompt experts quantize activations to NVFP4 and run sm_121a block-scaled FP4 mma; unset or blank is 0)" },
+@@ -223,7 +223,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows (planned per row count), so a row's bits do not depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on; GB10 cut: prefill +6..9%, decode +1..16%), else 1)" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mul1 expert calls of 128 rows or more take the 64-member tiled prompt kernels on the mul1 codebook, tf_exl3_prompt_*_mul1; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank is 1 (12-13, full cand-4.0 at TP=4, fp8 KV: prefill 8K/32K 814/816 -> 1675/1584 tok/s, decode x1/x4 unchanged, WikiText NLL vs the nf8192 golden +0.548% vs +0.427%, a reorder-scale shift; +0.53 GiB a rank); 0: the 16-member grouped kernels)" },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank is 1 (12-13, full cand-4.0 at TP=4, fp8 KV: prefill 8K/32K 814/816 -> 1675/1584 tok/s, decode x1/x4 unchanged, WikiText NLL vs the nf8192 golden +0.548% vs +0.427%, a reorder-scale shift; +0.53 GiB a rank); 0: the 16-member grouped kernels, from 128 rows still the tiled ones if TF_INKLING2_EXL3_PROMPT_MUL1=1)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_EXL3_PROMPT_MUL1_ALL: mul1 expert calls of 16 rows or fewer take decode-shaped kernels, a warp a weight tile over all of K in the tiled kernels' order, so the tiled kernels' bits at the grouped decode kernel's warp count; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_STAGE_TIMES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, profiling only: prompt calls of 512 rows or more log each layer stage's summed time from timing events on the main stream; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 0: on GB10 the 16-member items are faster, prefill +66% on a 6-layer cut and +37..40% on the full model at TP=4 (8K 648 -> 885, 32K 633 -> 887 tok/s), decode and NLL bits unchanged)" },
+-- 
+2.53.0
+

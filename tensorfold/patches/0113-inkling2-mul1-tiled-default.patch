@@ -1,0 +1,122 @@
+From 6f204d66434f970d78a730329fadc8ad58e06b13 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:14:21 -0700
+Subject: [PATCH] 0113 inkling2: TF_INKLING2_EXL3_PROMPT_MUL1_ALL defaults to 1
+ (the mul1 tiled expert kernels at every row count)
+
+Measured 12-13 on the full cand-4.0 pack at TP=4 (Dells, fp8 KV, 12.17 GiB reserve, 0112 image, interleaved
+def/R1-C/def/R1-C): cold prefill 8K/32K 814/816, 1675/1584, 885/863, 1485/1633 tok/s (means 850/840 -> 1580/1609,
+1.9x); decode x1 38.95 -> 38.70 (-0.6%), x4 134.8 -> 134.5 tok/s; exact_diag PASS and exact.py concurrent PASS x2 with
+the prompt cache on; needle 499,958 tokens found, prefill 912 -> 450 s; WikiText NLL vs the nf8192 golden +0.548%
+(defaults +0.427%; on the cut the shift matches a pure reorder: mean |dlogprob| 0.0128 vs PROMPT_DENSE=1's 0.0147);
++0.53 GiB a rank (model 82.61 -> 83.14 GiB). Cut: prefill 3.1x, decode -3.4..-4.0% (TP=4 shows no decode cost);
+passes check PASS on bf16 and fp8 (4 texts to 20,480 tokens, negative control 4/4). The settings word binds it
+(bit 6). 0: the 16-member grouped kernels, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig       |  2 +-
+ zig/src/families/inkling2/experts.zig      | 10 +++++-----
+ zig/src/families/inkling2/row_defaults.zig |  8 +++++---
+ zig/src/platform/environment.zig           |  2 +-
+ 4 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 1b429be..c81e4b1 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -559,7 +559,7 @@ pub const Engine = struct {
+             .local => false,
+             .nccl => |x| x.ordered,
+         };
+-        return row_defaults.word(.{ .prompt_dense = e.m.prompt != null, .mix_pre = e.m.ops.pre_on, .experts_wide = e.m.experts.wide_mul1, .fa2_sliding = e.m.attn.fa2_sliding, .prompt4_fp8 = e.m.attn.prompt4_fp8, .ordered = ordered, .protocol = follow_protocol, .pass_rows = e.pass_rows });
++        return row_defaults.word(.{ .prompt_dense = e.m.prompt != null, .mix_pre = e.m.ops.pre_on, .experts_wide = e.m.experts.wide_mul1, .fa2_sliding = e.m.attn.fa2_sliding, .prompt4_fp8 = e.m.attn.prompt4_fp8, .ordered = ordered, .mul1_tiled = @import("experts.zig").prompt_mul1_all, .protocol = follow_protocol, .pass_rows = e.pass_rows });
+     }
+ 
+     /// Made once at init (Engine.prepareLogprobs), never between a chunk's dispatch and its gathers: a rank that failed
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 4df7a28..a1ef8cd 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -59,7 +59,7 @@ const Fast = struct {
+             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
+             .dn_fuse = if (try fuseFromEnv()) .{ try m.function("tf_exl3_prompt_down_k4_fuse"), try m.function("tf_exl3_prompt_down_k6_fuse"), try m.function("tf_exl3_prompt_down_fuse") } else null,
+             .combine_nd = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_NO_SLOT_ROWS", true)) try m.function("tf_exl3_down_combine_nd") else null,
+-            .mul1 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1", false) or try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", false)) .{
++            .mul1 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1", false) or try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", true)) .{
+                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4_mul1"), try m.function("tf_exl3_prompt_gu_capped_k6_mul1"), try m.function("tf_exl3_prompt_gu_capped_k8_mul1") },
+                 .dn = .{ try m.function("tf_exl3_prompt_down_k4_mul1"), try m.function("tf_exl3_prompt_down_k6_mul1"), try m.function("tf_exl3_prompt_down_k8_mul1") },
+                 // TF_INKLING2_PROMPT_NB (default 1): the nb forms, an item's block count fixed at compile time (the same bits)
+@@ -127,9 +127,9 @@ fn promptWidth(k2: u32) ?usize {
+ 
+ /// TF_INKLING2_EXL3_PROMPT_MUL1 (default 0): mul1 layers take the tiled prompt kernels too (Kernels.load sets it).
+ pub var prompt_mul1: bool = false;
+-/// TF_INKLING2_EXL3_PROMPT_MUL1_ALL (default 0; implies PROMPT_MUL1): mul1 layers take the tiled kernels at every row
+-/// count, decode rows included, so a row's expert sums never depend on its call's rows (the tiled and the 16-member
+-/// grouped kernels differ in their last bits).
++/// TF_INKLING2_EXL3_PROMPT_MUL1_ALL (default 1 since 0113; implies PROMPT_MUL1): mul1 layers take the tiled kernels at
++/// every row count, decode rows included, so a row's expert sums never depend on its call's rows (the tiled and the
++/// 16-member grouped kernels differ in their last bits). 0: the 16-member grouped kernels at every row count.
+ pub var prompt_mul1_all: bool = false;
+ 
+ /// Whether a layer's call of `rows` rows takes the tiled prompt kernels.
+@@ -173,7 +173,7 @@ pub const Kernels = struct {
+         errdefer mod.unload();
+         const fast = if (try fastFromEnv()) try Fast.resolve(main.mod) else null;
+         prompt_mul1 = if (fast) |f| f.mul1 != null else false;
+-        prompt_mul1_all = prompt_mul1 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", false);
++        prompt_mul1_all = prompt_mul1 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", true);
+         const mxfp8: ?Mxfp8 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MXFP8", true) and try d.currentCapability() >= 120) blk: {
+             var mm = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_mxfp8);
+             errdefer mm.unload();
+diff --git a/zig/src/families/inkling2/row_defaults.zig b/zig/src/families/inkling2/row_defaults.zig
+index 28904e5..e47d98a 100644
+--- a/zig/src/families/inkling2/row_defaults.zig
++++ b/zig/src/families/inkling2/row_defaults.zig
+@@ -24,16 +24,18 @@ pub const Settings = struct {
+     fa2_sliding: bool,
+     prompt4_fp8: bool,
+     ordered: bool,
++    mul1_tiled: bool = false, // TF_INKLING2_EXL3_PROMPT_MUL1_ALL in effect (0113)
+     protocol: u64,
+     pass_rows: u64,
+ };
+ 
+-/// bit 0 PROMPT_DENSE, 1 MIX_PRE, 2 EXPERTS_WIDE, 3 FA2_SLIDING, 4 PROMPT4_FP8, 5 ORDERED_EXCHANGE; bits 8..15 the follow
++/// bit 0 PROMPT_DENSE, 1 MIX_PRE, 2 EXPERTS_WIDE, 3 FA2_SLIDING, 4 PROMPT4_FP8, 5 ORDERED_EXCHANGE, 6 the mul1 tiled
++/// expert kernels at every row count; bits 8..15 the follow
+ /// protocol; bits 16.. the prompt pass rows.
+ pub fn word(s: Settings) u64 {
+     return @as(u64, @intFromBool(s.prompt_dense)) | @as(u64, @intFromBool(s.mix_pre)) << 1 |
+         @as(u64, @intFromBool(s.experts_wide)) << 2 | @as(u64, @intFromBool(s.fa2_sliding)) << 3 |
+-        @as(u64, @intFromBool(s.prompt4_fp8)) << 4 | @as(u64, @intFromBool(s.ordered)) << 5 |
++        @as(u64, @intFromBool(s.prompt4_fp8)) << 4 | @as(u64, @intFromBool(s.ordered)) << 5 | @as(u64, @intFromBool(s.mul1_tiled)) << 6 |
+         (s.protocol & 0xff) << 8 | s.pass_rows << 16;
+ }
+ 
+@@ -59,7 +61,7 @@ test "row and int4 defaults: mul1 x int4 x unset/blank/0/1, an explicit value al
+ test "settings word: each switch its own bit, the protocol and pass rows above, distinct words for distinct settings" {
+     const base: Settings = .{ .prompt_dense = false, .mix_pre = false, .experts_wide = false, .fa2_sliding = false, .prompt4_fp8 = false, .ordered = false, .protocol = 2, .pass_rows = 2048 };
+     try std.testing.expectEqual(@as(u64, 2 << 8 | 2048 << 16), word(base));
+-    const fields = .{ "prompt_dense", "mix_pre", "experts_wide", "fa2_sliding", "prompt4_fp8", "ordered" };
++    const fields = .{ "prompt_dense", "mix_pre", "experts_wide", "fa2_sliding", "prompt4_fp8", "ordered", "mul1_tiled" };
+     inline for (fields, 0..) |name, bit| {
+         var s = base;
+         @field(s, name) = true;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bdb6cd1..45a0418 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -223,7 +223,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows (planned per row count), so a row's bits do not depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on; GB10 cut: prefill +6..9%, decode +1..16%), else 1)" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mul1 expert calls of 128 rows or more take the 64-member tiled prompt kernels on the mul1 codebook, tf_exl3_prompt_*_mul1; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank is 1 (12-13, full cand-4.0 at TP=4, fp8 KV: prefill 8K/32K 814/816 -> 1675/1584 tok/s, decode x1/x4 unchanged, WikiText NLL vs the nf8192 golden +0.548% vs +0.427%, a reorder-scale shift; +0.53 GiB a rank); 0: the 16-member grouped kernels)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_EXL3_PROMPT_MUL1_ALL: mul1 expert calls of 16 rows or fewer take decode-shaped kernels, a warp a weight tile over all of K in the tiled kernels' order, so the tiled kernels' bits at the grouped decode kernel's warp count; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_STAGE_TIMES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, profiling only: prompt calls of 512 rows or more log each layer stage's summed time from timing events on the main stream; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 0: on GB10 the 16-member items are faster, prefill +66% on a 6-layer cut and +37..40% on the full model at TP=4 (8K 648 -> 885, 32K 633 -> 887 tok/s), decode and NLL bits unchanged)" },
+-- 
+2.53.0
+

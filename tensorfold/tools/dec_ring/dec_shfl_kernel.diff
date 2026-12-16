@@ -1,0 +1,99 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index e25e5ca..997c424 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -827,3 +827,10 @@ TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_k4_fuse_nb, 4)
+ TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_k6_fuse_nb, 6)
+ TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_fuse_nb, 8)
+ #undef TF_EXL3_PROMPT_DOWN_FUSE_NB
++
++// tf_exl3_grouped_dec_1 with the 2- and 4-bit tiles' words read once (TF_INKLING2_EXL3_DEC_SHFL, warp_tiles_shfl):
++// the same sums and z. Defined last, so the others keep their SASS.
++extern "C" __global__ void tf_exl3_grouped_dec_1s(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index 788a21d..52addb5 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -62,9 +62,59 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
+     tf_common::cp_wait<0>();
+ }
+ 
++// warp_tiles' sums with every trellis word read once (TF_INKLING2_EXL3_DEC_SHFL; 2- and 4-bit tiles): a k row's NT
++// tiles are NT * TW contiguous words, so lane l loads words l, l + 32, ... (a tile ahead) and takes the words its
++// windows span (load_lane_words' tile[(word + i) % TW]) from their owners by __shfl_sync. A tile's words sit in one
++// register of every lane (TW 16 or 32), so the shuffles index registers at compile time. The same words, decode, MMAs
++// and k order. After MiaAI-Lab GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold patch 0081 (exl3r: read every trellis
++// word once); written for this kernel's tiles.
++template <int CB, int K2, int NT>
++__device__ __forceinline__ void warp_tiles_shfl(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++                                                const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
++                                                const int (&r1)[1], int lane, float (&acc)[1][NT][2][4]) {
++    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), SW = NT * TW, R = SW / 32;
++    static_assert(SW % 32 == 0 && (TW == 16 || TW == 32), "a tile's words in one register of every lane");
++    const bool ok0 = r0[0] >= 0, ok1 = r1[0] >= 0;
++    const size_t kstride = (size_t)ntiles * TW;
++    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    int word, offset;
++    lane_start<K2>(lane, word, offset);
++    uint32_t nx[R];
++    if (nkt > 0) {
++#pragma unroll
++        for (int r = 0; r < R; ++r) nx[r] = ldg_stream_u32(tb + 32 * r + lane);
++    }
++    for (int i = 0; i < nkt; ++i) {
++        uint32_t cur[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) cur[r] = nx[r];
++        if (i + 1 < nkt) {
++#pragma unroll
++            for (int r = 0; r < R; ++r) nx[r] = ldg_stream_u32(tb + (size_t)(i + 1) * kstride + 32 * r + lane);
++        }
++        const int k = (kt0 + i) * 16;
++        uint32_t a[1][4];
++        a[0][0] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k) : 0u;
++        a[0][1] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k) : 0u;
++        a[0][2] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k + 8) : 0u;
++        a[0][3] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k + 8) : 0u;
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            uint32_t w[LW];
++#pragma unroll
++            for (int l = 0; l < LW; ++l) w[l] = __shfl_sync(0xffffffffu, cur[(j * TW) / 32], (j * TW) % 32 + (word + l) % TW);
++            uint32_t b0[2], b1[2];
++            decode_lane<K2, CB>(w, lane, b0, b1);
++            mma16816(acc[0][j][0], a[0], b0);
++            mma16816(acc[0][j][1], a[0], b1);
++        }
++    }
++}
++
+ // grouped_body<CB, DEC_NT, DEC_W, LOAD, 1> with the shared sums and the rings in one buffer: the same programs, k order
+ // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
+-template <int CB, int LOAD>
++// SHFL (tf_exl3_grouped_dec_1s): the 2- and 4-bit tiles through warp_tiles_shfl.
++template <int CB, int LOAD, bool SHFL = false>
+ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
+     if (u >= a.ucount[0]) return;
+@@ -109,7 +159,17 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+ #pragma unroll
+             for (int c = 0; c < 4; ++c) acc[0][i][h][c] = 0.f;
+ 
+-    switch (k2) {
++    bool shuffled = false;
++    if constexpr (SHFL) {
++        if (k2 == 4) {
++            warp_tiles_shfl<CB, 4, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);
++            shuffled = true;
++        } else if (k2 == 8) {
++            warp_tiles_shfl<CB, 8, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);
++            shuffled = true;
++        }
++    }
++    if (!shuffled) switch (k2) {
+         case DEC_RING_K2:
+             warp_tiles_ring<CB, DEC_RING_K2, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;

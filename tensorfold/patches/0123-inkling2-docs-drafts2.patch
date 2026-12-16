@@ -1,0 +1,45 @@
+From a3d9aa63b9fc1ce77095fa3569bfe23b3929d979 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:56:11 -0700
+Subject: [PATCH 2/2] 0123 docs (Codex sign-off review of 0120-0121):
+ DSPARK_TP2 is on by default at two ranks when eligible; without a drafter
+ grammar and context-copy proposals are still verified; greedy replies equal
+ alone and next to structured requests (0122)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ docs/recipes/inkling-2-small-cuda.md | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/docs/recipes/inkling-2-small-cuda.md b/docs/recipes/inkling-2-small-cuda.md
+index fc5d1a3..750cbfd 100644
+--- a/docs/recipes/inkling-2-small-cuda.md
++++ b/docs/recipes/inkling-2-small-cuda.md
+@@ -49,13 +49,16 @@ TF_INKLING2_RANK=$RANK TF_INKLING2_WORLD=2 NCCL_COMM_ID=<head address>:<port> TF
+ ```
+ 
+ `--context 131072 --parallel 4` gives four streams of 128K. The KV cache is bf16 unless `--kv-cache fp8` or `int4`.
+-`--drafter /model` reads the bundled DSpark drafter (`mtp.safetensors`, 7 drafts a block) on rank 0. TF_INKLING2_DSPARK_TP2=1
+-splits it over two ranks only at TP=2 with FP8 drafter execution and a resident 8-bit or bf16 head; on packs whose head
+-is EXL3 the engine says so and rank 0 drafts alone. With `--no-drafts` or no `--drafter` every stream decodes one token
+-a step. On one server (fixed kernels), a request's greedy reply, its logprob rows (first token, verify windows) and its
+-prompt_logprobs are the same with drafts as with `"draft": false`. Restarting with or without `--drafter` is a
+-different configuration: at TP=4 the drafter changes the default mul1 expert kernels (tiled without drafts, grouped
+-with them; TF_INKLING2_EXL3_PROMPT_MUL1_ALL), and those differ in their last bits.
++`--drafter /model` reads the bundled DSpark drafter (`mtp.safetensors`, 7 drafts a block). At TP=2 it is split over
++both ranks by default (TF_INKLING2_DSPARK_TP2 is 1 at two ranks) when the head is resident 8-bit or bf16 and the drafter
++runs FP8 (TF_INKLING2_DSPARK_FP8, default 1); otherwise (an EXL3 head, FP8 off, TP=4, or TF_INKLING2_DSPARK_TP2=0) rank 0
++drafts alone, and the engine logs why. With `--no-drafts` or no `--drafter` there is no DSpark drafter, but a
++structured-output request's grammar can still propose tokens and TF_INKLING2_COPY_DRAFTS=1 (default 0) adds copies from
++the stream's context; the target verifies every proposed token. On one server (fixed kernels), a request's greedy
++reply, its logprob rows (first token, verify windows) and its prompt_logprobs are the same with drafts as with
++`"draft": false`, and the same alone as next to other requests, structured ones included. Restarting with or without
++`--drafter` is a different configuration: at TP=4 the drafter changes the default mul1 expert kernels (tiled without
++drafts, grouped with them; TF_INKLING2_EXL3_PROMPT_MUL1_ALL), and those differ in their last bits.
+ 
+ The family refuses any other setup by name: one rank (but TF_INKLING2_ONE_RANK=1, for checks on a truncated pack), a
+ rank count other than 2 or 4, a GPU other than GB10, another codebook or exllamav3 version,
+-- 
+2.53.0
+

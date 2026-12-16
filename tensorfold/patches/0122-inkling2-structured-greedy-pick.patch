@@ -1,0 +1,91 @@
+From 6875f92873563239f447e41f3bf7eb63883f5ba8 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:56:00 -0700
+Subject: [PATCH 1/2] 0122 inkling2: an unmasked greedy row in a structured
+ verify keeps the plain draw's pick (Codex sign-off review of 0120-0121)
+
+A verify batch with any grammar-masked window drew EVERY row from the gathered bf16 rows (tf_draw_rows, greedy rule:
+argmax, lowest id on a tie), while the same unmasked greedy request alone picks over the ranks' fp32 top1 (draw). On a
+near tie (two logits equal after bf16 rounding; spacing 0.125 at |logit| 16-32) a grammar request in the batch could
+change its neighbor's greedy token: concurrent != solo. drawStructuredParts now also runs draw's fp32 top1 on every row
+and gathers the (value, id) pairs on every rank; rank 0 keeps the masked draw for grammar parts and sampled parts and
+the fp32 pick (the same reduction as draw) for unmasked greedy parts. Masked rows, sampled rows and every non-structured
+path are unchanged. Followers join one more gather in a structured verify: follow_protocol 3 -> 4 (mixed ranks refuse
+at ready). q8-head packs' fused top1 is not taken under a grammar either way (fused_top1 needs !structured).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig | 30 +++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index cfdc880..daf3692 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -65,7 +65,7 @@ pub const Reader = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, w
+ pub const lp_rows = shared_rows;
+ 
+ /// The follow (rank 0 -> others) protocol revision: 2 since chunks carry prompt_logprobs' k and lookahead token.
+-pub const follow_protocol: u64 = 3; // 3: redraw flag 1 = the redrawn first token's logprob row (0120)
++pub const follow_protocol: u64 = 4; // 3: redraw flag 1 = the redrawn first token's logprob row (0120); 4: a structured verify also gathers every row's fp32 top1 (0122)
+ 
+ pub const Engine = struct {
+     gpa: std.mem.Allocator,
+@@ -839,6 +839,9 @@ pub const Engine = struct {
+     }
+ 
+     /// Structured output verify: every rank gathers all `rows` into `smp.full`; rank 0 masks grammar rows and draws all.
++    /// An unmasked greedy part keeps the plain draw's pick (fp32 top1 over the ranks' (value, id) pairs, as `draw`), so a
++    /// grammar request in the batch cannot change its neighbor's tokens: the bf16 row's argmax can differ on a near tie
++    /// (0122, Codex sign-off review of 0120-0121). Every rank runs that top1 and its gather.
+     fn drawStructuredParts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
+         const st = &e.st.?;
+         const sh = e.w.share;
+@@ -846,6 +849,13 @@ pub const Engine = struct {
+         const real = @min(n, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
+         try ops.tobf(&e.m.ops, e.stream, b.logits.ptr, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
+         try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, rows);
++        const stride = pickStride(rows);
++        const vals = e.picks.ptr + sh.rank * stride;
++        try ops.top1(&e.m.ops, e.stream, b.logits.ptr, rows, n, real, sh.vocab.lo, vals, vals + rows * 4);
++        switch (e.exchange) {
++            .local => {},
++            .nccl => |x| if (x.group) |g| try g.allGather(e.stream, vals, e.picks.ptr, stride) else try x.lib.check(x.lib.api.ncclAllGather(vals, e.picks.ptr, stride, .u8, x.comm, e.stream.handle), "ncclAllGather"),
++        }
+         if (sh.rank != 0) {
+             try e.stream.synchronize();
+             return e.gathered();
+@@ -865,11 +875,29 @@ pub const Engine = struct {
+             row += p.ids.len;
+         }
+         try e.smp.drawFullRows(e.stream, rows, rules[0..rows], metas[0..rows], out_all[0..rows]);
++        try e.stream.synchronize();
+         try e.gathered();
++        const bytes = e.picks_host[0 .. sh.world * stride];
++        try e.picks.download(0, bytes);
+         row = 0;
+         for (parts) |p| {
+             e.slot = p.slot;
+             @memcpy(p.out[0..p.ids.len], out_all[row..][0..p.ids.len]);
++            if (p.bits == 0 and e.seqs[p.slot].sampling == null) for (0..p.ids.len) |k| {
++                const r = row + k;
++                var best: f32 = -std.math.inf(f32);
++                var id: u32 = 0;
++                for (0..sh.world) |q| {
++                    const at = q * stride;
++                    const v: f32 = @bitCast(std.mem.readInt(u32, bytes[at + r * 4 ..][0..4], .little));
++                    const i = std.mem.readInt(u32, bytes[at + rows * 4 + r * 4 ..][0..4], .little);
++                    if (v > best or (v == best and i < id)) {
++                        best = v;
++                        id = i;
++                    }
++                }
++                p.out[k] = id;
++            };
+             row += p.ids.len;
+         }
+     }
+-- 
+2.53.0
+

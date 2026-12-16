@@ -1,0 +1,182 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index b5c7430..45fdc3a 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -875,3 +875,41 @@ extern "C" __global__ void tf_exl3_down_combine_nd(const DownArgs a) {
+     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
+ }
+ }  // namespace tf_exl3
++
++// Panel V5 round 7 T2 screen (TF_INKLING2_PROMPT_X): the shared-input capped gate/up at fixed blocks with tmain_x
++// (XST stages, the next chunk's first k step decoded beside this chunk's last MMAs). The same xd.
++template <int K2, int XST>
++__device__ __forceinline__ void prompt_gu_capped_x(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {
++    const int item = blockIdx.y;
++    if (item >= counts[0]) return;
++    if (items[3 * item] == skip) return;
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_x_bytes<K2, XST>() > tsmem_bytes<K2>() ? tsmem_x_bytes<K2, XST>() : tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int nb = (items[3 * item + 2] + 15) >> 4;
++    if (xdiv > 1) {
++        switch (nb) {
++            case 1: tgateup<TPM, K2, true, 1, XST>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap); break;
++            case 2: tgateup<TPM, K2, true, 2, XST>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap); break;
++            case 3: tgateup<TPM, K2, true, 3, XST>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap); break;
++            default: tgateup<TPM, K2, true, 4, XST>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap); break;
++        }
++    } else {
++        tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
++    }
++}
++#define TF_EXL3_PROMPT_GU_X(K2_, XST_)                                                                                             \
++    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_capped_x##XST_##_k##K2_(const half* __restrict__ Xg, \
++            const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,                         \
++            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
++            const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, \
++            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {                           \
++        prompt_gu_capped_x<K2_, XST_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit,         \
++                                      act_mode, skip, gate_cap, up_cap);                                                          \
++    }
++TF_EXL3_PROMPT_GU_X(4, 4)
++TF_EXL3_PROMPT_GU_X(4, 5)
++TF_EXL3_PROMPT_GU_X(6, 4)
++#undef TF_EXL3_PROMPT_GU_X
+diff --git a/zig/kernels/cuda/exl3_prompt_tiles.cuh b/zig/kernels/cuda/exl3_prompt_tiles.cuh
+index cd4137d..662f84a 100644
+--- a/zig/kernels/cuda/exl3_prompt_tiles.cuh
++++ b/zig/kernels/cuda/exl3_prompt_tiles.cuh
+@@ -105,6 +105,108 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+     __syncthreads();   // the stages become the epilogue's sums
+ }
+ 
++// TF_INKLING2_PROMPT_X (the shared-input gate/up at fixed blocks): ST stages, and the next chunk's first k step decoded
++// beside this chunk's last MMAs (after MiaAI-Lab GLM-5.3-DERISKED-Cyber 0078's schedule). Each fragment is the same
++// decode of the same words and every accumulator takes its MMAs in the same ascending k order: tmain's sums.
++template <int K2, int ST>
++constexpr int tsmem_x_bytes() {
++    const int gu = ST * tstage_halves<TPM, K2>() * 2;
++    const int ep = 2 * TPH * GU_ES * 4, dn = TPH * DN_ES * 4;
++    return gu > ep ? (gu > dn ? gu : dn) : (ep > dn ? ep : dn);
++}
++template <int MATS, int XR, int K2, int NBF, int ST>
++__device__ __forceinline__ void tmain_x(const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ tp0,
++        const uint64_t* __restrict__ tp1, const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, int xdiv,
++        half* stage, float (&acc)[TMT][TNB][4]) {
++    static_assert(TKT == 2 && ST >= 4 && NBF > 0, "two k steps a chunk; a stage beyond the one decoded ahead");
++    constexpr int SH = tstage_halves<XR, K2>();
++    constexpr int TW = tile_words<K2>(), PIECES = TW / 4;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    int mat, nt_unused;
++    ttile<MATS>(warp * TMT, cb, mat, nt_unused);
++    const int chunks = K / TBK;
++    const uint32_t* T0 = reinterpret_cast<const uint32_t*>(tp0[e]);
++    const uint32_t* T1 = reinterpret_cast<const uint32_t*>(tp1[e]);
++    const int nblocks = NBF;
++#pragma unroll
++    for (int i = 0; i < TMT; ++i)
++#pragma unroll
++        for (int j = 0; j < TNB; ++j)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
++    auto load = [&](int chunk) {
++        half* dst = stage + (size_t)(chunk % ST) * SH;
++        const int k0 = chunk * TBK;
++        for (int idx = threadIdx.x; idx < XR * (TBK / 8); idx += TT) {
++            const int m = idx / (TPM * (TBK / 8)), rem = idx % (TPM * (TBK / 8)), i = rem / (TBK / 8), j = rem % (TBK / 8);
++            if (i >= nblocks * 16) continue;
++            const int r = rows_sh[i];
++            const half* src = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : (r / xdiv)) * K + k0 + j * 8;
++            cp_async16(dst + ((size_t)m * TPM + i) * TXS + j * 8, src, r >= 0);
++        }
++        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS);
++        for (int idx = threadIdx.x; idx < 16 * TKT * PIECES; idx += TT) {
++            const int q = idx / (TKT * PIECES), kk = (idx / PIECES) % TKT, part = idx % PIECES;
++            int wm, nt;
++            ttile<MATS>(q, cb, wm, nt);
++            const uint32_t* src = (wm ? T1 : T0) + (((size_t)chunk * TKT + kk) * NTILES + nt) * TW + part * 4;
++            cp_async16(wdst + ((size_t)q * TKT + kk) * TW + part * 4, src, true);
++        }
++    };
++    auto decode = [&](int chunk, int kk, uint32_t (&a)[TMT][4]) {
++        const uint32_t* ws = reinterpret_cast<const uint32_t*>(stage + (size_t)(chunk % ST) * SH + (size_t)XR * TXS);
++#pragma unroll
++        for (int i = 0; i < TMT; ++i) {
++            uint32_t b0[2], b1[2];
++            decode_tile_p<K2>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
++            a[i][0] = b0[0]; a[i][1] = b1[0]; a[i][2] = b0[1]; a[i][3] = b1[1];
++        }
++    };
++    auto mmas = [&](int chunk, int kk, const uint32_t (&a)[TMT][4]) {
++        const half* xs = stage + (size_t)(chunk % ST) * SH + (size_t)(XR == TPM ? 0 : mat) * TPM * TXS;
++#pragma unroll
++        for (int jb = 0; jb < NBF; ++jb) {
++            uint32_t r[4];
++            const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++            ldmatrix4(r, xs + (size_t)row * TXS + kk * 16 + ((lane >> 3) & 1) * 8);
++            const uint32_t bl[2] = {r[0], r[1]}, bh[2] = {r[2], r[3]};
++#pragma unroll
++            for (int i = 0; i < TMT; ++i) {
++                mma16816(acc[i][2 * jb], a[i], bl);
++                mma16816(acc[i][2 * jb + 1], a[i], bh);
++            }
++        }
++    };
++#pragma unroll
++    for (int c = 0; c < ST - 1; ++c) {
++        if (c < chunks) load(c);
++        cp_commit();
++    }
++    uint32_t an[TMT][4];
++    cp_wait<ST - 2>();
++    __syncthreads();
++    decode(0, 0, an);
++    for (int c = 0; c < chunks; ++c) {
++        cp_wait<ST - 3>();   // chunks c and c + 1 landed
++        __syncthreads();     // ... for every warp, and every warp is past chunk c - 1 (its slot takes chunk c + ST - 1)
++        if (c + ST - 1 < chunks) load(c + ST - 1);
++        cp_commit();
++        uint32_t a0[TMT][4], a1[TMT][4];
++#pragma unroll
++        for (int i = 0; i < TMT; ++i)
++#pragma unroll
++            for (int q = 0; q < 4; ++q) a0[i][q] = an[i][q];
++        decode(c, 1, a1);
++        mmas(c, 0, a0);
++        if (c + 1 < chunks) {
++            decode(c + 1, 0, an);
++        }
++        mmas(c, 1, a1);
++    }
++    cp_wait<0>();
++    __syncthreads();
++}
++
+ // acc (members TPH * hf .. + TPH - 1) -> E[member - TPH * hf][col] fp32, row stride ES; col0: first tile's column.
+ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (&acc)[TMT][TNB][4], int hf) {
+     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+@@ -122,7 +224,8 @@ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (
+ }
+ 
+ // CAPS: Inkling 2's softcapped SwiGLU (tf_exl3_gateup_capped's rounding), act_mode and limit unread.
+-template <int XR, int K2, bool CAPS = false, int NBF = 0>
++// XST: 0 runs tmain; 4 or more runs tmain_x at XST stages (NBF fixed, shared input).
++template <int XR, int K2, bool CAPS = false, int NBF = 0, int XST = 0>
+ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
+         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
+@@ -135,7 +238,11 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<2, XR, K2, NBF>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    if constexpr (XST > 0) {
++        tmain_x<2, XR, K2, NBF, XST>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    } else {
++        tmain<2, XR, K2, NBF>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    }
+     float* Eg = reinterpret_cast<float*>(smem_raw);
+     int mat, nt;
+     ttile<2>(warp * TMT, cb, mat, nt);

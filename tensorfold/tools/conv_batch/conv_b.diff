@@ -1,0 +1,89 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 0d74a99..921f12d 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -870,6 +870,84 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
+     state[2 * C + c] = last ? h2 : input(end - 1);
+ }
+ 
++// TF_INKLING2_CONV_BATCH: tf_ink2_conv with a full 32-row block's rows taken 8 at a time: the 8 rows' inputs, their
++// base/resid operand and dynamic taps are loaded into registers first, then the 8 rows are computed and stored in
++// order (the loads no longer wait behind the previous row's stores). The same arithmetic per row: the same bits.
++// A partial block runs tf_ink2_conv's loop.
++extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv_b(const ConvArgs a) {
++    tf_pdl::enter();
++    const int c = blockIdx.x * blockDim.x + threadIdx.x;
++    const int C = a.C, r0 = blockIdx.z * 32, hd = a.dyn ? c / (C / a.heads) : 0;
++    const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
++    if (c >= C || r0 >= sg.y) return;
++    float* state = a.state + sg.z * a.state_stride;
++    const auto input = [&](int t) {
++        const size_t at = static_cast<size_t>(t) * C + c;
++        float x = a.x_bf16 ? bf(static_cast<const uint16_t*>(a.x)[at]) : static_cast<const float*>(a.x)[at];
++        for (int r = 1; r < a.parts; ++r) x += static_cast<const float*>(a.x)[at + r * a.part_stride];
++        return a.round_in ? bfr(x) : x;
++    };
++    const int t0 = sg.x + r0, t1 = sg.x + min(sg.y, r0 + 32), end = sg.x + sg.y;
++    float h0 = r0 == 0 ? state[c] : input(t0 - 3), h1 = r0 == 0 ? state[C + c] : input(t0 - 2);
++    float h2 = r0 == 0 ? state[2 * C + c] : input(t0 - 1);
++    float w0, w1, w2, w3;
++    if (a.dyn) {
++        w0 = bf(a.w[c]), w1 = bf(a.w[C + c]), w2 = bf(a.w[2 * C + c]), w3 = bf(a.w[3 * C + c]);
++    } else {
++        const uint16_t* w = a.w + static_cast<size_t>(c) * kConvTaps;
++        w0 = bf(w[0]), w1 = bf(w[1]), w2 = bf(w[2]), w3 = bf(w[3]);
++    }
++    const auto row = [&](int t, float x, float e, const float4 d) {
++        const size_t at = static_cast<size_t>(t) * C + c;
++        float y;
++        if (a.hist) a.hist[at] = x;
++        if (a.dyn) {
++            y = (w0 + d.x) * x + (w1 + d.y) * h2;
++            y += (w2 + d.z) * h1;
++            y += (w3 + d.w) * h0;
++            y = (y + x) / 3.0f;
++        } else {
++            y = w0 * h0 + w1 * h1;
++            y += w2 * h2;
++            y += w3 * x;
++            y = (y + x) / 2.2360679774997896f;
++        }
++        if (a.mode == 0) a.out[at] = tobf(y);
++        else if (a.mode == 1) a.resid[at] = e + bfr(y);
++        else a.out[at] = tobf(e + bfr(y));
++        h0 = h1, h1 = h2, h2 = x;
++    };
++    const auto extra = [&](int t) {
++        const size_t at = static_cast<size_t>(t) * C + c;
++        return a.mode == 1 ? (a.base ? bf(a.base[at]) : 0.0f) : a.mode == 2 ? a.resid[at] : 0.0f;
++    };
++    const auto taps = [&](int t) {
++        return a.dyn ? *reinterpret_cast<const float4*>(a.dyn + (static_cast<size_t>(t) * a.heads + hd) * kConvTaps)
++                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    };
++    if (t1 - t0 == 32) {
++        for (int tb = t0; tb < t1; tb += 8) {
++            float xs[8], es[8];
++            float4 ds[8];
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                xs[j] = input(tb + j);
++                es[j] = extra(tb + j);
++                ds[j] = taps(tb + j);
++            }
++#pragma unroll
++            for (int j = 0; j < 8; ++j) row(tb + j, xs[j], es[j], ds[j]);
++        }
++    } else {
++        for (int t = t0; t < t1; ++t) row(t, input(t), extra(t), taps(t));
++    }
++    if (r0 != 0) return;
++    const bool last = t1 == end;  // else the stream's last three inputs, recomputed
++    state[c] = last ? h0 : input(end - 3);
++    state[C + c] = last ? h1 : input(end - 2);
++    state[2 * C + c] = last ? h2 : input(end - 1);
++}
++
+ // A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
+ struct RewindSite {
+     float* state;

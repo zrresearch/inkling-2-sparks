@@ -1,0 +1,54 @@
+From 016d6b2ee1f269cf0471d807e0c606467460e4df Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:41:15 -0700
+Subject: [PATCH] 0115 lanes: the drafter wrapper passes prompt_rows through
+ (prompt_logprobs with DSpark drafts)
+
+core/lanes/drafted.zig built its vtables without prompt_rows, so a target that fills Stream.prompt_rows (inkling2 since
+0093) lost prompt_logprobs as soon as a drafter wrapped it: the TP=2 DSpark build answered 'prompt_logprobs are not
+supported by this model or backend' (12-14, len1+len3, image 0114). Every table now has a prompt_rows twin, chosen
+when the target's vtable sets it; the target's prompt passes run as before, so the rows reach the stream unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/core/lanes/drafted.zig | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index b5c4bf1..bb3637f 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -72,7 +72,7 @@ pub const Drafted = struct {
+     };
+     pub fn backend(x: *Drafted) be.Backend {
+         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
+-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows) };
++        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.prompt_rows) };
+     }
+ 
+     const cancellable: [4]be.Backend.VTable = blk: {
+@@ -87,7 +87,19 @@ pub const Drafted = struct {
+         break :blk tables;
+     };
+ 
+-    fn vtableFor(planned: bool, steps: bool, cancels: bool, rows: bool) *const be.Backend.VTable {
++    /// Every table again with prompt_rows on, for a target whose prefill fills Stream.prompt_rows (prompt_logprobs):
++    /// the target's prompt passes run as they are, so the rows reach the stream through the wrapper unchanged.
++    const prompt_row_tables: [16]be.Backend.VTable = blk: {
++        var tables = [_]be.Backend.VTable{ legacy_vtable, planned_vtable, stepped_legacy, stepped_planned, cancellable[0], cancellable[1], cancellable[2], cancellable[3], row_tables[0], row_tables[1], row_tables[2], row_tables[3], row_tables[4], row_tables[5], row_tables[6], row_tables[7] };
++        for (&tables) |*v| v.prompt_rows = true;
++        break :blk tables;
++    };
++
++    fn vtableFor(planned: bool, steps: bool, cancels: bool, rows: bool, prompt_rows: bool) *const be.Backend.VTable {
++        if (prompt_rows) {
++            const i: usize = if (rows) 8 + @as(usize, @intFromBool(cancels)) * 4 + @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned) else if (cancels) 4 + @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned) else @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned);
++            return &prompt_row_tables[i];
++        }
+         if (rows) return &row_tables[@as(usize, @intFromBool(cancels)) * 4 + @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned)];
+         if (cancels) return &cancellable[@as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned)];
+         if (steps) return if (planned) &stepped_planned else &stepped_legacy;
+-- 
+2.53.0
+

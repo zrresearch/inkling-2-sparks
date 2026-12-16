@@ -1,0 +1,105 @@
+From 10e5c9e89d24094b6f3d2dad85ab9e8b34a1965c Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 04:41:21 -0700
+Subject: [PATCH] 0128 inkling2: a greedy stream's first token under a mask
+ that allows every real token keeps the prompt end's fp32 pick (Codex sign-off
+ review of 0126-0127)
+
+firstMaskedFn redrew the first token from bf16 under any grammar mask, so a mask that allows every real token could lose
+a near tie the unconstrained fp32 pick won (10.0 @ 5 vs 10.01 @ 30). Lanes.keepsFirst (greedy and freeRows(mask, 1,
+real_vocab) == 1) returns the saved first handle and its logprob row, decided on rank 0 before any redraw command.
+Unit test with a negative control: without the branch the modeled bf16 redraw picks 5, with it 30.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/lanes.zig | 62 +++++++++++++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index d777491..210fca7 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -73,6 +73,11 @@ pub const Lanes = struct {
+         return free;
+     }
+ 
++    /// A first token's mask that changes nothing for a greedy stream: it allows every real token (0128).
++    fn keepsFirst(mask: []const u32, greedy: bool, real: usize) bool {
++        return greedy and freeRows(mask, 1, real) == 1;
++    }
++
+     fn putBits(self: *Lanes, row: usize, rows: usize, masks: []const u32) !struct { dev: u64, words: usize } {
+         if (masks.len == 0) return .{ .dev = 0, .words = 0 };
+         if (rows == 0 or masks.len % rows != 0 or row + rows > engine.shared_rows) return error.InvalidGrammarMasks;
+@@ -372,6 +377,10 @@ pub const Lanes = struct {
+         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
+         const placed = try self.putBits(0, 1, mask);
+         if (placed.dev == 0) return error.InvalidGrammarMasks;
++        // 0128: a greedy stream whose first mask allows every real token keeps the prompt end's pick (draw's fp32 top1,
++        // its logprob row as made there): a bf16 redraw could lose a near tie that pick won. Decided on rank 0 before any
++        // redraw command, so the other ranks see none.
++        if (keepsFirst(mask, self.x.e.seqs[l.slot].sampling == null, self.x.e.c.real_vocab)) return l.first orelse error.NoFirstToken;
+         try self.x.bind(l.slot);
+         const t = try self.x.redraw(position, placed.dev, placed.words, s.logprobs);
+         // 0120: the row of the token the grammar chose (scored on the unmasked logits), not the unconstrained pick's
+@@ -599,3 +608,56 @@ test "freeRows: a window that crosses the grammar's activation frees its rows be
+     m[6253 + 6251] = 0x01ff_ffff; // row 1: real id 200,057 (bit 25 of word 6251) not allowed
+     try std.testing.expectEqual(@as(u8, 0b01), Lanes.freeRows(&m, 2, real));
+ }
++
++test "first token: a greedy stream's first mask that allows every real token keeps the fp32 pick a bf16 redraw loses (0128)" {
++    // 40 real ids in two mask words (ids 40-63 padding); a near tie: 10.0 at id 5, 10.01 at id 30. The prompt end's
++    // draw (fp32 top1) picks 30; both are 10.0 in bf16, where a redraw's lowest-id rule picks 5.
++    const real = 40;
++    var logits: [real]f32 = @splat(0);
++    logits[5] = 10.0;
++    logits[30] = 10.01;
++    const model = struct {
++        fn bf16(v: f32) u16 { // round to nearest even, as the sampler's tobf
++            const b: u32 = @bitCast(v);
++            return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
++        }
++        fn allowed(mask: []const u32, i: usize) bool {
++            return (mask[i / 32] >> @intCast(i % 32)) & 1 != 0;
++        }
++        fn plain(l: []const f32) u32 { // fp32 top1, lowest id on a tie
++            var best: usize = 0;
++            for (l, 0..) |v, i| if (v > l[best]) {
++                best = i;
++            };
++            return @intCast(best);
++        }
++        fn redraw(l: []const f32, mask: []const u32) u32 { // bf16 top1 over the allowed ids, lowest id on a tie
++            var best: ?usize = null;
++            for (l, 0..) |v, i| if (allowed(mask, i) and (best == null or bf16(v) > bf16(l[best.?]))) {
++                best = i;
++            };
++            return @intCast(best.?);
++        }
++        /// The first token as firstMaskedFn makes it: the saved pick when keepsFirst (with the fix), else the redraw.
++        fn first(fixed: bool, l: []const f32, mask: []const u32, greedy: bool, r: usize) u32 {
++            return if (fixed and Lanes.keepsFirst(mask, greedy, r)) plain(l) else redraw(l, mask);
++        }
++    };
++    const free = [_]u32{ std.math.maxInt(u32), 0x0000_00ff }; // every real id, padding clear
++    try std.testing.expectEqual(@as(u32, 30), model.plain(&logits));
++    // negative control: without 0128 the free first mask changes the greedy token (30 -> 5)
++    try std.testing.expectEqual(@as(u32, 5), model.first(false, &logits, &free, true, real));
++    // with 0128 it keeps the unconstrained pick
++    try std.testing.expectEqual(@as(u32, 30), model.first(true, &logits, &free, true, real));
++    // a mask missing one real id (39) is a real constraint: redrawn as before
++    const one_out = [_]u32{ std.math.maxInt(u32), 0x0000_007f };
++    try std.testing.expect(!Lanes.keepsFirst(&one_out, true, real));
++    try std.testing.expectEqual(@as(u32, 5), model.first(true, &logits, &one_out, true, real));
++    // a sampled stream always redraws under its mask
++    try std.testing.expect(!Lanes.keepsFirst(&free, false, real));
++    // Inkling's 200,058 real ids, padding of the last real word and a padding word clear: free
++    var m: [6253]u32 = @splat(std.math.maxInt(u32));
++    m[6251] = 0x03ff_ffff;
++    m[6252] = 0;
++    try std.testing.expect(Lanes.keepsFirst(&m, true, 200_058));
++}
+-- 
+2.53.0
+

@@ -1,0 +1,399 @@
+diff --git a/zig/src/families/inkling2/admit_test.zig b/zig/src/families/inkling2/admit_test.zig
+index 96c8a27..47ed7ca 100644
+--- a/zig/src/families/inkling2/admit_test.zig
++++ b/zig/src/families/inkling2/admit_test.zig
+@@ -23,14 +23,16 @@ const Fake = struct {
+     }
+ };
+ 
+-test "inkling2 admission: GB10 at two ranks only, read from the device before any module load" {
++test "inkling2 admission: GB10 at two or four ranks, read from the device before any module load" {
+     var driver: cuda.Driver = undefined;
+     driver.api.cuDeviceGetAttribute = Fake.attribute;
+     driver.api.cuModuleLoadData = Fake.load;
+     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+     Fake.sm = 121;
+     try admit.check(&ctx, 2);
+-    for ([_]usize{ 1, 3, 4 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
++    try admit.check(&ctx, 4); // TP=4 (Mia's 0001)
++    // world 1 only with TF_INKLING2_ONE_RANK=1 (unset here)
++    for ([_]usize{ 1, 3, 5 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
+     for ([_]u32{ 80, 90, 100, 120, 122 }) |sm| {
+         Fake.sm = sm;
+         try t.expectError(error.Inkling2RequiresSm121, admit.check(&ctx, 2));
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 6d65543..17738bd 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -113,9 +113,9 @@ pub const Engine = struct {
+     prompt_logprobs: ?PromptWant = null, // set around a prefill that scores its prompt rows (lanes, follow)
+     first_k: ?u8 = null, // the first token's logprob row with `k` alternatives (a stream with logprobs)
+     first_words: [logprob.words]u32 = undefined, // rank 0: that row, made at the prompt's end
+-    lp_bufs: ?fw.Buffers = null, // prompt_logprobs passes: lp_rows rows, every row's logits (made at first use)
+-    lp_shape: fw.Shape = undefined,
++    lp_logits: ?cuda.DeviceBuffer = null, // prompt_logprobs head passes: fp32 [lp_rows][this rank's vocab] (first use)
+     lp_dev: ?cuda.DeviceBuffer = null, // picks (lp_rows u32) then words (lp_rows x logprob.words u32)
++    lp_words: [lp_rows * logprob.words]u32 = undefined, // rank 0: a head pass's prompt rows (no allocation on the fill thread)
+     window_k: ?u8 = null, // set around a verify whose windows want logprob rows (lanes, follow): every rank gathers
+     window_words: [shared_rows * logprob.words]u32 = undefined, // rank 0: the verify's rows, in its row order
+     helds: []Held = &.{},
+@@ -244,7 +244,7 @@ pub const Engine = struct {
+         e.smp.deinit();
+         e.gpa.free(e.picks_host);
+         e.picks.free();
+-        if (e.lp_bufs) |*b| b.deinit();
++        if (e.lp_logits) |*b| b.free();
+         if (e.lp_dev) |*b| b.free();
+         for ([_]?cuda.DeviceBuffer{ e.sites, e.backup, e.taps_p, e.taps_d, e.held, e.prompt_logits }) |b| if (b) |x| {
+             var y = x;
+@@ -442,7 +442,6 @@ pub const Engine = struct {
+         const st = &e.st.?;
+         if (ids.len == 0 or ids.len + window_rows >= e.capacity) return error.PromptTooLong;
+         if (start >= ids.len or rows == 0 or rows > e.pass_rows) return error.BadChunk;
+-        if (e.prompt_logprobs) |want| return e.prefillLogprobs(ids, start, rows, want);
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
+         const end = @min(ids.len, start + rows);
+@@ -460,11 +459,12 @@ pub const Engine = struct {
+             n = @min(end - at, most);
+             const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
+             var g = f;
+-            g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
++            g.skip_logits = at + n < ids.len and e.prompt_logprobs == null; // only the last call draws; prompt_logprobs score every pass's normed rows
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+             if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+             e.gen += 1;
+             try g.run(st, &item);
++            if (e.prompt_logprobs) |want| try e.promptRows(want, g, ids, at, n);
+         }
+         if (e.taps_on) {
+             e.chunk_slot = e.slot;
+@@ -485,86 +485,52 @@ pub const Engine = struct {
+         return t[0];
+     }
+ 
+-    /// prefillChunk for a stream with prompt_logprobs: passes of lp_rows rows on lp_bufs, every row's logits made
+-    /// whole (the sampler's gather) and scored against the next prompt token (rank 0's reader). Cache resumes are off
+-    /// for such streams (lanes), and the passes are all lp_rows wide: the rows' bits are this path's own.
+-    fn prefillLogprobs(e: *Engine, ids: []const u32, start: usize, rows: usize, want: PromptWant) !?u32 {
+-        const st = &e.st.?;
+-        if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+-        e.states.overwrite(e.slot, start);
+-        const end = @min(ids.len, start + rows);
+-        try st.ensurePages(e.slot, end + window_rows, &e.states);
+-        try st.syncPageTable(e.stream);
+-        const bl = try e.lpBuffers();
+-        var at = start;
+-        var n: usize = 0;
+-        while (at < end) : (at += n) {
+-            n = @min(end - at, lp_rows);
+-            var g = e.forward(bl, e.lp_shape);
+-            if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+-            if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+-            const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
+-            e.gen += 1;
+-            try g.run(st, &item);
+-            try e.promptRows(want, bl, ids, at, n);
+-        }
+-        if (e.taps_on) {
+-            e.chunk_slot = e.slot;
+-            e.chunk_at = start;
+-            e.chunk_rows = end - start;
+-            e.chunk_gen = e.gen;
+-            if (end == ids.len) try e.holdRows(e.slot, e.taps_p.?.ptr, end - 1 - start, end - 1, 1);
+-        }
+-        if (end < ids.len) return null;
+-        const last = n - 1; // the prompt's last row in the last pass
+-        if (e.prompt_logits) |pl| {
+-            const bytes = e.w.share.vocab.len() * 4;
+-            try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(pl.ptr + e.slot * bytes, bl.logits.ptr + last * bytes, bytes, e.stream.handle), "cuMemcpyDtoDAsync");
+-        }
+-        var t: [1]u32 = undefined;
+-        try e.draw(bl, last, 1, ids.len, e.seqs[e.slot].sampling, &t);
+-        if (e.first_k) |k| try e.firstRow(bl, last, t[0], k);
+-        return t[0];
+-    }
+-
+-    fn lpBuffers(e: *Engine) !*fw.Buffers {
+-        if (e.lp_bufs == null) {
+-            e.lp_shape = e.shape_p;
+-            e.lp_shape.rows = lp_rows;
+-            e.lp_shape.logit_rows = 0;
+-            e.lp_bufs = try fw.Buffers.init(e.gpa, e.d, &e.w, e.lp_shape, null);
+-        }
+-        _ = try e.lpDev();
+-        return &e.lp_bufs.?;
+-    }
+-
+     /// Picks (lp_rows u32) then logprob words (lp_rows rows): made at first use.
+     fn lpDev(e: *Engine) !cuda.DeviceBuffer {
+         if (e.lp_dev == null) e.lp_dev = try cuda.DeviceBuffer.alloc(e.d, lp_rows * 4 * (1 + logprob.words));
+         return e.lp_dev.?;
+     }
+ 
+-    /// A pass's `n` rows of logits (bl, from row 0; this rank's columns) made whole on rank 0 (bf16, the sampler's
+-    /// gather: every rank runs it) and, on rank 0, scored against the next prompt tokens into the reader.
+-    fn promptRows(e: *Engine, want: PromptWant, bl: *fw.Buffers, ids: []const u32, at: usize, n: usize) !void {
++    /// A pass's `n` rows scored for prompt_logprobs: its final-normed rows (f's buffers, written by the pass's final
++    /// mix) through the head lp_rows at a time, made whole (bf16, the sampler's gather: every rank runs it) and, on
++    /// rank 0, scored against the next prompt tokens into the reader. The pass itself is the plain one: a request with
++    /// prompt_logprobs gets the bits a request without them gets.
++    fn promptRows(e: *Engine, want: PromptWant, f: fw.Forward, ids: []const u32, at: usize, n: usize) !void {
+         const sh = e.w.share;
+         const nv = sh.vocab.len();
+         const real = @min(nv, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
+-        try ops.tobf(&e.m.ops, e.stream, bl.logits.ptr, n, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
+-        try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, n);
+-        const reader = want.reader orelse return; // the other ranks: the gather only
+-        const m = @min(n, ids.len -| (at + 1)); // rows whose next token is in the prompt
+-        if (m == 0) return;
+-        const dev = e.lp_dev.?;
+-        const picks = ids[at + 1 ..][0..m];
+-        try dev.upload(0, std.mem.sliceAsBytes(picks));
+-        const out = dev.ptr + lp_rows * 4;
+-        try e.smp.logprobRows(e.stream, e.smp.full.ptr, m, dev.ptr, want.k, out);
+-        try e.stream.synchronize();
+-        const words = try e.gpa.alloc(u32, m * logprob.words);
+-        defer e.gpa.free(words);
+-        try cuda.memory.download(e.d, out, std.mem.sliceAsBytes(words));
+-        try reader.call(reader.ctx, words, picks);
++        const h: usize = e.c.hidden;
++        if (e.lp_logits == null) e.lp_logits = try cuda.DeviceBuffer.alloc(e.d, lp_rows * nv * 4);
++        const lg = e.lp_logits.?.ptr;
++        const dev = try e.lpDev();
++        var r: usize = 0;
++        while (r < n) : (r += lp_rows) {
++            const m = @min(lp_rows, n - r);
++            try f.headRows(f.b.normed + r * h * 2, m, lg);
++            try ops.tobf(&e.m.ops, e.stream, lg, m, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
++            try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, m);
++            const reader = want.reader orelse {
++                try e.stream.synchronize();
++                try e.gathered(); // the other ranks: the gather only, its async failures surfaced
++                continue;
++            };
++            const p0 = at + r;
++            const k = @min(m, ids.len -| (p0 + 1)); // rows whose next token is in the prompt
++            if (k == 0) {
++                try e.stream.synchronize();
++                try e.gathered();
++                continue;
++            }
++            const picks = ids[p0 + 1 ..][0..k];
++            try dev.upload(0, std.mem.sliceAsBytes(picks));
++            const out = dev.ptr + lp_rows * 4;
++            try e.smp.logprobRows(e.stream, e.smp.full.ptr, k, dev.ptr, want.k, out);
++            try e.stream.synchronize();
++            try e.gathered();
++            const words = e.lp_words[0 .. k * logprob.words];
++            try cuda.memory.download(e.d, out, std.mem.sliceAsBytes(words));
++            try reader.call(reader.ctx, words, picks);
++        }
+     }
+ 
+     /// The first token's logprob row (row `row` of b's logits, the prompt's last), for a stream with logprobs: every
+@@ -575,12 +541,16 @@ pub const Engine = struct {
+         const real = @min(nv, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
+         try ops.tobf(&e.m.ops, e.stream, b.logits.ptr + row * nv * 4, 1, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
+         try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, 1);
+-        if (sh.rank != 0) return;
++        if (sh.rank != 0) {
++            try e.stream.synchronize();
++            return e.gathered();
++        }
+         const dev = try e.lpDev();
+         try dev.upload(0, std.mem.asBytes(&pick));
+         const out = dev.ptr + lp_rows * 4;
+         try e.smp.logprobRows(e.stream, e.smp.full.ptr, 1, dev.ptr, k, out);
+         try e.stream.synchronize();
++        try e.gathered();
+         try cuda.memory.download(e.d, out, std.mem.sliceAsBytes(&e.first_words));
+     }
+ 
+@@ -641,7 +611,10 @@ pub const Engine = struct {
+         for (parts) |p| rows += p.ids.len;
+         try ops.tobf(&e.m.ops, e.stream, e.bd.logits.ptr, rows, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
+         try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, rows);
+-        if (sh.rank != 0) return;
++        if (sh.rank != 0) {
++            try e.stream.synchronize();
++            return e.gathered();
++        }
+         const dev = try e.lpDev();
+         var picks: [shared_rows]u32 = undefined;
+         var r: usize = 0;
+@@ -653,6 +626,7 @@ pub const Engine = struct {
+         const out = dev.ptr + lp_rows * 4;
+         try e.smp.logprobRows(e.stream, e.smp.full.ptr, rows, dev.ptr, k, out);
+         try e.stream.synchronize();
++        try e.gathered();
+         try cuda.memory.download(e.d, out, std.mem.sliceAsBytes(e.window_words[0 .. rows * logprob.words]));
+     }
+ 
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index ca6ed52..93298c1 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1093,6 +1093,17 @@ pub const Forward = struct {
+         return .{ .x = mine, .parts = 1, .stride = 0, .bf16 = true };
+     }
+ 
++    /// The head on `rows` final-normed rows at `x` (bf16 [rows][hidden]) into `out` (fp32 [rows][this rank's vocab
++    /// columns]), softcapped: prompt_logprobs' rows of a pass, after the pass (its own bits stay the pass's).
++    pub fn headRows(f: Forward, x: u64, rows: usize, out: u64) !void {
++        const k = &f.m.ops;
++        const nv = f.w.share.vocab.len();
++        const cap = f.w.config.logit_softcap;
++        if (k.q8_tc and rows <= ops.q8_tc_rows_max and f.w.head == .q8) return ops.q8dotCap(k, f.stream, x, f.w.head.q8, out, rows, cap);
++        try f.dense(f.w.head, x, rows, out, .f32);
++        try ops.softcap(k, f.stream, out, rows * nv, cap);
++    }
++
+     fn dense(f: Forward, wt: weights.Linear, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
+         try f.proj(f.stream, &f.m.dense, wt, null, 0, x, rows, y, dt);
+     }
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 1595400..908a0f2 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -107,7 +107,9 @@ pub const Lanes = struct {
+         fn read(ctx: *anyopaque, words: []const u32, picks: []const u32) anyerror!void {
+             const p: *Sink = @ptrCast(@alignCast(ctx));
+             const w = lanes.logprob.words;
+-            for (picks, 0..) |tok, i| try p.s.prompt_rows.append(p.gpa, lanes.LogprobRow.fromWords(words[i * w ..][0..w], tok, p.s.prompt_logprobs.?));
++            // capacity for the whole prompt was reserved at its start (chunkFor): no allocation on the fill thread
++            if (p.s.prompt_rows.items.len + picks.len > p.s.prompt_rows.capacity) return error.PromptRowsOverflow;
++            for (picks, 0..) |tok, i| p.s.prompt_rows.appendAssumeCapacity(lanes.LogprobRow.fromWords(words[i * w ..][0..w], tok, p.s.prompt_logprobs.?));
+         }
+     };
+ 
+@@ -218,6 +220,8 @@ pub const Lanes = struct {
+         const l = try claim(&self.lanes, self.x.e.gpa, s, self);
+         l.fill = null;
+         l.first = null;
++        l.first_row = null;
++        s.prompt_rows.clearRetainingCapacity(); // a retried prefill scores its prompt afresh
+         l.pictures = s.images.len > 0;
+         errdefer _ = self.lanes.remove(s);
+         try self.x.bind(l.slot);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 02f82f0..d7160e2 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -224,7 +224,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ATTN_FOLD_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: global attention folds its key chunks in order for every call, decode and prompt alike; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index b01bbc0..cf6d75b 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -3,7 +3,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const ink = @import("inkling2");
+ 
+-const usage = "usage: tf-inkling2-engine graphs|greedy|passes <model dir> <ids.json> <out dir> [context] [new]\n" ++
++const usage = "usage: tf-inkling2-engine graphs|greedy|passes|nll <model dir> <ids.json> <out dir> [context] [new]\n" ++
+     "  nll: each text one prompt (passes of [new] rows, default 2048), every row's logits: nll.json = [[logprob of the\n" ++
+     "       next prompt token, top-1 id], ...] over the texts in order (nll.py's format; ranks combine exactly in fp64)\n" ++
+     "  passes: each text prefilled in passes of 2048..1 rows, its last prompt rows fed as decode rows, and a negative\n" ++
+@@ -69,6 +69,8 @@ pub fn main(init: std.process.Init) !u8 {
+     if (nll) {
+         e.graphs.settings.on = false;
+         const prow = @min(if (args.len > 6) new else ink.engine.prompt_rows, e.pass_rows);
++        if (prow == 0) return error.ZeroPassRows;
++        for (list.items) |t| if (t.ids.len < 2) return error.TextTooShort;
+         var shape = e.shape_p;
+         shape.rows = prow;
+         shape.logit_rows = 0;
+@@ -98,12 +100,15 @@ pub fn main(init: std.process.Init) !u8 {
+         try json.appendSlice(a, "]\n");
+         if (r0) {
+             try out.writeFile(io, .{ .sub_path = "nll.json", .data = json.items });
++            if (count == 0) return error.NoPositions;
+             std.debug.print("nll: {d} positions, perplexity {d:.4} (passes of {d} rows)\n", .{ count, @exp(-sum_lp / @as(f64, @floatFromInt(count))), prow });
+         }
+         return 0;
+     }
+     if (passes) {
+         e.graphs.settings.on = false;
++        if (new < 2) return error.NeedTwoDecodeRows;
++        for (list.items) |t| if (t.ids.len < 10) return error.TextTooShort;
+         var bad: usize = 0;
+         var negctl_seen: usize = 0;
+         for (list.items) |t| {
+@@ -308,11 +313,11 @@ fn nllRows(e: *ink.engine.Engine, a: std.mem.Allocator, bx: *ink.forward.Buffers
+     const real = @min(nv, @as(usize, e.c.real_vocab) -| lo);
+     const lg = try a.alloc(f32, rows * nv);
+     try bx.logits.download(0, std.mem.sliceAsBytes(lg));
+-    const W = 5; // words a row: max, sum exp(x - max), top value, top id, target logit (-inf: not this rank's)
+-    const mine = try a.alloc(f32, rows * W);
++    const W = 5; // fp64 words a row: max, sum exp(x - max), top value, top id, target logit (-inf: not this rank's)
++    const mine = try a.alloc(f64, rows * W);
+     for (0..rows) |r| {
+         const x = lg[r * nv ..][0..real];
+-        var m: f32 = -std.math.inf(f32);
++        var m: f32 = -std.math.inf(f32); // the logits are fp32; every partial below is kept in fp64
+         var ti: usize = 0;
+         for (x, 0..) |v, j| if (v > m) {
+             m = v;
+@@ -321,44 +326,45 @@ fn nllRows(e: *ink.engine.Engine, a: std.mem.Allocator, bx: *ink.forward.Buffers
+         var sum: f64 = 0;
+         for (x) |v| sum += @exp(@as(f64, v) - m);
+         const p = at + r;
+-        var tl: f32 = -std.math.inf(f32);
++        var tl: f64 = -std.math.inf(f64);
+         if (p + 1 < ids.len) {
+             const tgt = ids[p + 1];
+             if (tgt >= lo and tgt < lo + real) tl = x[tgt - lo];
+         }
+-        mine[r * W ..][0..W].* = .{ m, @floatCast(sum), m, @floatFromInt(lo + ti), tl };
++        mine[r * W ..][0..W].* = .{ m, sum, m, @floatFromInt(lo + ti), tl };
+     }
+     const world = sh.world;
+     var all = mine;
+     if (world > 1) {
+-        var dm = try cuda.DeviceBuffer.alloc(e.d, rows * W * 4);
++        var dm = try cuda.DeviceBuffer.alloc(e.d, rows * W * 8);
+         defer dm.free();
+-        var da = try cuda.DeviceBuffer.alloc(e.d, world * rows * W * 4);
++        var da = try cuda.DeviceBuffer.alloc(e.d, world * rows * W * 8);
+         defer da.free();
+         try dm.upload(0, std.mem.sliceAsBytes(mine));
+-        try group.?.allGather(e.stream, dm.ptr, da.ptr, rows * W * 4);
++        try group.?.allGather(e.stream, dm.ptr, da.ptr, rows * W * 8);
+         try e.stream.synchronize();
+-        all = try a.alloc(f32, world * rows * W);
++        try group.?.check(); // the gather's async (RoCE) failures
++        all = try a.alloc(f64, world * rows * W);
+         try da.download(0, std.mem.sliceAsBytes(all));
+     }
+     var out: std.ArrayList(NllRec) = .empty;
+     for (0..rows) |r| {
+         if (at + r + 1 >= ids.len) continue; // the last prompt row predicts nothing in the text
+         var mm: f64 = -std.math.inf(f64);
+-        for (0..world) |q| mm = @max(mm, @as(f64, all[(q * rows + r) * W]));
++        for (0..world) |q| mm = @max(mm, all[(q * rows + r) * W]);
+         var ss: f64 = 0;
+         var top: u32 = 0;
+         var tv: f64 = -std.math.inf(f64);
+         var tl: f64 = -std.math.inf(f64);
+         for (0..world) |q| {
+             const w = all[(q * rows + r) * W ..][0..W];
+-            ss += @as(f64, w[1]) * @exp(@as(f64, w[0]) - mm);
++            ss += w[1] * @exp(w[0] - mm);
+             const id: u32 = @intFromFloat(w[3]);
+             if (w[2] > tv or (w[2] == tv and id < top)) {
+                 tv = w[2];
+                 top = id;
+             }
+-            if (w[4] != -std.math.inf(f32)) tl = w[4];
++            if (w[4] != -std.math.inf(f64)) tl = w[4];
+         }
+         try out.append(a, .{ .lp = tl - (mm + @log(ss)), .top = top });
+     }

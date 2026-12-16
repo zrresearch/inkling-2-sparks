@@ -1,0 +1,167 @@
+From 8a95e487448380ed2c967786b2895229fed149ac Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:16:28 -0700
+Subject: [PATCH] 0103 inkling2 review fixes (Codex on 0102): follower chunk
+ ids made once, ready binds every rank-shared setting, hasher not orphaned,
+ docs
+
+- follow: a chunk's prompt ids go in a capacity-sized buffer made before the step loop (no follower allocation
+  between rank 0's dispatch and the collectives).
+- settingsWord adds FA2_SLIDING, PROMPT4_FP8, ORDERED_EXCHANGE and the prompt pass rows (TF_INKLING2_PROMPT_ROWS):
+  ranks that differ refuse at ready instead of hanging or summing different arithmetic.
+- prepareLogprobs runs before the checkpoint hasher is taken, so a failed allocation abandons it (errdefer).
+- snap_cut_invariant's comment, the recipe and the environment guide say where chunk invariance holds (measured):
+  mul1 defaults on bf16/fp8 KV; int4 KV with FA2_SLIDING=0 PROMPT4_FP8=0; other checkpoints with PROMPT_DENSE=0
+  MIX_PRE=0. TP=2 or 4 in the docs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ docs/environment.md                  |  4 ++--
+ docs/recipes/inkling-2-small-cuda.md | 12 ++++++++----
+ zig/src/families/inkling2/engine.zig | 15 +++++++++++----
+ zig/src/families/inkling2/follow.zig |  8 ++++++--
+ zig/src/families/inkling2/native.zig |  9 ++++++---
+ 5 files changed, 33 insertions(+), 15 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 7d80b99..1a44a01 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -98,8 +98,8 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_NEMOTRON_RANK` | Nemotron 3.5 Super on CUDA: a whole rank index from 0 through 4294967295, set with `TF_NEMOTRON_WORLD`; unset with it gives one rank |
+ | `TF_NEMOTRON_WORLD` | Nemotron 3.5 Super on CUDA: a whole rank count from 1 through 4294967295, set with `TF_NEMOTRON_RANK`; unset with it gives one rank |
+ | `TF_NEMOTRON_WIDE_ROUNDS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` lets Nemotron's shared rounds hold 16 streams and 32 rows on GB10 (one rank, non-latent, not Bolt, no `--precision checkpoint`, no bf16 experts, no Sliding Weights or saved lessons; refused with a log line naming why), each row's bits as in two 16-row rounds; a lone stream's window is unchanged |
+-| `TF_INKLING2_RANK` | Inkling 2 on CUDA: a whole rank index, 0 or 1 at two ranks, set with `TF_INKLING2_WORLD`; unset with it gives one rank |
+-| `TF_INKLING2_WORLD` | Inkling 2 on CUDA: a whole rank count, 2 on CUDA, set with `TF_INKLING2_RANK`; unset with it gives one rank |
++| `TF_INKLING2_RANK` | Inkling 2 on CUDA: a whole rank index below `TF_INKLING2_WORLD` (0 or 1 at two ranks, 0 to 3 at four), set with it; unset with it gives one rank |
++| `TF_INKLING2_WORLD` | Inkling 2 on CUDA: a whole rank count, 2 or 4 on CUDA, set with `TF_INKLING2_RANK`; unset with it gives one rank |
+ | `TF_MINIMAX_RANK` | MiniMax-M3.1-Flash on CUDA: a whole rank index, 0 or 1 at two ranks, set with `TF_MINIMAX_WORLD`; unset with it gives one rank |
+ | `TF_MINIMAX_WORLD` | MiniMax-M3.1-Flash on CUDA: a whole rank count, 2 at CUDA, set with `TF_MINIMAX_RANK`; unset with it gives one rank |
+ | `TF_MINIMAX_GRAPHS` | MiniMax-M3.1-Flash on CUDA: exactly `0` or `1`, the same on every rank; default off. `1` records each one-stream decode verify window's launches as a CUDA graph and updates the held graph with that round's arguments before launching it (one graph per row count, sparse or dense attention, and taps); the same kernels with the same arguments in the same order, so tokens keep their bits. A refused capture or refresh on any rank sends every rank back to eager launches |
+diff --git a/docs/recipes/inkling-2-small-cuda.md b/docs/recipes/inkling-2-small-cuda.md
+index f2e22f1..8812989 100644
+--- a/docs/recipes/inkling-2-small-cuda.md
++++ b/docs/recipes/inkling-2-small-cuda.md
+@@ -28,12 +28,15 @@ and shards), so any exllamav3 1.x pack of the model on the `mul1` codebook loads
+ | `exl3.zig`, `pack_weights.zig`, `shard.zig`, `shape.zig` | The pack's reader: EXL3 projections, grouped experts, the head, each cut to its rank |
+ | `forward.zig`, `prompt_dense.zig` | A call's rows through every layer: decode rows of several streams, or a prompt chunk |
+ | `engine.zig`, `kept.zig`, `sampler.zig` | One rank's engine: slots, graphed decode rows, prompt chunks, kept prompt states, draws |
+-| `follow.zig`, `lanes.zig`, `native.zig`, `admit.zig` | Rank 0 serves and sends each step to rank 1; the lanes backend behind `serve` |
++| `follow.zig`, `lanes.zig`, `native.zig`, `admit.zig` | Rank 0 serves and sends each step to the other ranks (TP=2 or 4); the lanes backend behind `serve` |
+ | `pictures.zig` | The server's image offer and each slot's image rows on every rank |
+ | `engine_main.zig` | `tf-inkling2-engine`: graph replay against eager rows, and greedy decode, on two ranks |
+ 
+-A row's bits do not depend on the other streams in its forward, the graph or how its prompt is cut into chunks, so
+-graphed decode equals eager decode and a resumed prompt equals a fresh one.
++A row's bits do not depend on the other streams in its forward or the graph, so graphed decode equals eager decode.
++How its prompt is cut into chunks leaves them alone only where every prompt kernel keeps one plan at all row counts:
++mul1 checkpoints by default on bf16 and fp8 KV (TF_INKLING2_PROMPT_DENSE and TF_INKLING2_MIX_PRE default to 0 there),
++int4 KV with TF_INKLING2_FA2_SLIDING=0 and TF_INKLING2_PROMPT4_FP8=0 as well, other checkpoints with the first two set
++to 0. There a resumed prompt equals a fresh one (tf-inkling2-engine passes; exact_diag with the prompt cache on).
+ 
+ ## Serving
+ 
+@@ -48,5 +51,6 @@ TF_INKLING2_RANK=$RANK TF_INKLING2_WORLD=2 NCCL_COMM_ID=<head address>:<port> TF
+ `--context 131072 --parallel 4` gives four streams of 128K. The KV cache is bf16. The bundled DSpark drafter
+ (`mtp.safetensors`) is not read yet, so every stream decodes one token a step.
+ 
+-The family refuses any other setup by name: one rank, a GPU other than GB10, another codebook or exllamav3 version,
++The family refuses any other setup by name: one rank (but TF_INKLING2_ONE_RANK=1, for checks on a truncated pack), a
++rank count other than 2 or 4, a GPU other than GB10, another codebook or exllamav3 version,
+ and a pack whose tensors differ from what the reader expects.
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 2e10086..e9a0c62 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -516,17 +516,24 @@ pub const Engine = struct {
+ 
+     /// prompt_logprobs' host buffers, made once (page allocator: the fill thread takes nothing from gpa).
+     /// prompt_logprobs' buffers (head logits, host rows, the gathers), made before the engine serves: every rank
+-    /// either has them or failed to start. About lp_rows x this rank's vocabulary x 4 bytes on the device and the host.
++    /// either has them or failed to start (a follower's chunk ids are made once too, follow.follow). About lp_rows x this rank's vocabulary x 4 bytes on the device and the host.
+     pub fn prepareLogprobs(e: *Engine) !void {
+         if (e.lp_logits == null) e.lp_logits = try cuda.DeviceBuffer.alloc(e.d, lp_rows * e.w.share.vocab.len() * 4);
+         try e.lpHost();
+     }
+ 
+-    /// The effective row switches and the follow protocol's revision, for the ranks' ready agreement (native.readyDigest):
+-    /// bit 0 PROMPT_DENSE, 1 MIX_PRE, 2 EXPERTS_WIDE; bits 8.. the chunk protocol (2: k and the lookahead token, 0100).
++    /// The effective settings every rank must share, for the ready agreement (native.readyDigest): bit 0 PROMPT_DENSE,
++    /// 1 MIX_PRE, 2 EXPERTS_WIDE, 3 FA2_SLIDING, 4 PROMPT4_FP8, 5 ORDERED_EXCHANGE; bits 8..15 the follow protocol (2: k
++    /// and the lookahead token, 0100); bits 16.. the prompt pass rows (TF_INKLING2_PROMPT_ROWS).
+     pub fn settingsWord(e: *const Engine) u64 {
++        const ordered = switch (e.exchange) {
++            .local => false,
++            .nccl => |x| x.ordered,
++        };
+         return @as(u64, @intFromBool(e.m.prompt != null)) | @as(u64, @intFromBool(e.m.ops.pre_on)) << 1 |
+-            @as(u64, @intFromBool(e.m.experts.wide_mul1)) << 2 | @as(u64, follow_protocol) << 8;
++            @as(u64, @intFromBool(e.m.experts.wide_mul1)) << 2 | @as(u64, @intFromBool(e.m.attn.fa2_sliding)) << 3 |
++            @as(u64, @intFromBool(e.m.attn.prompt4_fp8)) << 4 | @as(u64, @intFromBool(ordered)) << 5 |
++            @as(u64, follow_protocol) << 8 | @as(u64, e.pass_rows) << 16;
+     }
+ 
+     /// Made once at init (Engine.prepareLogprobs), never between a chunk's dispatch and its gathers: a rank that failed
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 689e5c1..5815077 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -352,6 +352,9 @@ fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
+ /// A rank other than 0 runs rank 0's steps until it ends (rank 0 decides cancels before it sends a step).
+ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+     cuda.tp_watch.sleep(e.io);
++    // a chunk's prompt ids (its rows and the token after them): the longest prompt the engine takes, made once
++    const follow_ids = try e.gpa.alloc(u32, e.capacity);
++    defer e.gpa.free(follow_ids);
+     while (true) {
+         const step = try link.receive();
+         const h = step.h;
+@@ -363,8 +366,9 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+             .chunk => {
+                 // the prompt's ids past this chunk are not needed here (the chunk's own rows carry its positions),
+                 // but for prompt_logprobs the token after it: its last row's pick
+-                const ids = try e.gpa.alloc(u32, h.a);
+-                defer e.gpa.free(ids);
++                // made once before the loop (follow_ids): nothing allocates between rank 0's dispatch and the collectives
++                if (h.a > follow_ids.len) return error.BadStep;
++                const ids = follow_ids[0..h.a];
+                 @memset(ids, 0);
+                 if (@as(u64, h.depth) + step.ids.len > ids.len) return error.BadStep;
+                 @memcpy(ids[h.depth..][0..step.ids.len], step.ids);
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index fe0309c..2bae68d 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2 native CUDA at TP=2 (TF_INKLING2_RANK, TF_INKLING2_WORLD, NCCL_COMM_ID): rank 0 serves, rank 1 follows.
++//! Inkling 2 native CUDA at TP=2 or 4 (TF_INKLING2_RANK, TF_INKLING2_WORLD, NCCL_COMM_ID): rank 0 serves, the others follow.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+@@ -19,7 +19,10 @@ pub const formats: []const []const u8 = &.{ "exl3", "modelopt-nvfp4", "modelopt-
+ pub const default_context: i64 = 1048576;
+ pub const max_segments: u32 = 1;
+ pub const prompt_rows: u32 = engine.prompt_rows;
+-/// Inkling 2 prompt passes are chunk-invariant: cache at exact message starts and shared-prefix forks.
++/// Inkling 2 prompt passes are taken as chunk-invariant: cache at exact message starts and shared-prefix forks. Measured
++/// (12-13): true on mul1 checkpoints with their defaults on bf16 and fp8 KV (PROMPT_DENSE and MIX_PRE off by default
++/// there); int4 KV also needs TF_INKLING2_FA2_SLIDING=0 and TF_INKLING2_PROMPT4_FP8=0, and other checkpoints need
++/// PROMPT_DENSE=0 MIX_PRE=0 set: otherwise a resumed prompt can differ from a fresh one in its last bits.
+ pub const snap_cut_invariant = true;
+ pub const snap_fork = true;
+ pub const window_rows: u32 = engine.window_rows;
+@@ -155,9 +158,9 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     try own.group.?.openRoce(gpa, io, ctx.d, own.e.stream, own.e.roceBytes());
+     errdefer if (own.group.?.fast) |f| f.deinit();
+     own.e.exchange = .{ .nccl = .{ .lib = &own.lib.?, .comm = own.comm, .group = &own.group.?, .ordered = try @import("forward.zig").orderedFromEnv() } };
++    try own.e.prepareLogprobs(); // before ready: no rank allocates between a chunk's dispatch and its gathers
+     const hashing = content.?;
+     content = null;
+-    try own.e.prepareLogprobs(); // before ready: no rank allocates between a chunk's dispatch and its gathers
+     own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o), own.e.settingsWord());
+     try load_cache.finishAfter(.{ io, own.e.checkpoint_digest }, cuda.tp_watch.ready);
+     // rank 0 admits by the smallest room of the ranks
+-- 
+2.53.0
+

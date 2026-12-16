@@ -1,0 +1,170 @@
+From e7d53adc17778e85ba3f51b644be1a8c08481798 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:19:44 -0700
+Subject: [PATCH] 0117 inkling2: an unset MUL1_ALL resolved off (two ranks or
+ drafts) also turns the 128-row tiled kernels off
+
+0116 cleared only experts.prompt_mul1_all when TF_INKLING2_EXL3_PROMPT_MUL1_ALL defaulted off at two ranks or with
+drafts. experts.prompt_mul1 stayed on (Kernels.load loads the mul1 kernels whenever ALL is unset), so mul1 calls of 128
+rows or more still took the tiled kernels and smaller calls the grouped ones (the R1-A mix, not row-invariant), and
+passRows still chose 4096. Engine.init now resolves both through row_defaults.mul1Final, so the unset default equals an
+explicit ALL=0 (grouped at every row count unless TF_INKLING2_EXL3_PROMPT_MUL1=1), before passRows and the buffers are
+sized; it logs the choice. The settings word binds the 128-row mode as bit 7. Host test: unset == explicit for 2/4
+ranks x drafts x PROMPT_MUL1, explicit wins; negative control (0116's rule) fails it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig       | 13 +++++-
+ zig/src/families/inkling2/experts.zig      |  2 +-
+ zig/src/families/inkling2/row_defaults.zig | 49 +++++++++++++++++++++-
+ zig/src/platform/environment.zig           |  2 +-
+ 4 files changed, 60 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 1a6105a..8988614 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -154,7 +154,16 @@ pub const Engine = struct {
+         // TF_INKLING2_EXL3_PROMPT_MUL1_ALL unset: the tiled mul1 kernels at every row count at four ranks without drafts,
+         // where they cost no decode; with drafts or at two ranks the verify windows' calls cost decode (0116)
+         const experts_mod = @import("experts.zig");
+-        if (experts_mod.prompt_mul1) experts_mod.prompt_mul1_all = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", row_defaults.mul1TiledDefault(world, o.drafts));
++        if (experts_mod.prompt_mul1) {
++            // 0117: ALL resolved off and TF_INKLING2_EXL3_PROMPT_MUL1 unset -> no tiled mul1 kernels at any row count (as
++            // an explicit ALL=0), so no 128-row switch between kernel families and 2048-row passes; before passRows
++            const from128 = try env.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1", false);
++            const all = try env.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", row_defaults.mul1TiledDefault(world, o.drafts));
++            const k = row_defaults.mul1Final(.{ .prompt_mul1 = experts_mod.prompt_mul1, .all = experts_mod.prompt_mul1_all }, all, from128);
++            experts_mod.prompt_mul1 = k.prompt_mul1;
++            experts_mod.prompt_mul1_all = k.all;
++            std.log.info("inkling2: mul1 expert kernels: {s} ({d} ranks, drafts {s})", .{ if (k.all) "tiled at every row count" else if (k.prompt_mul1) "tiled from 128 rows, grouped below" else "grouped at every row count", world, if (o.drafts) "on" else "off" });
++        }
+         if (row_defaults.int4Override(e.w.mul1, o.kv4)) {
+             // int4 KV on mul1: the attention prompt kernels' row-count plans off unless set (a resumed prompt then equals a
+             // fresh one, as native.snap_cut_invariant declares); Kernels.load read them before the pack and KV were known
+@@ -564,7 +573,7 @@ pub const Engine = struct {
+             .local => false,
+             .nccl => |x| x.ordered,
+         };
+-        return row_defaults.word(.{ .prompt_dense = e.m.prompt != null, .mix_pre = e.m.ops.pre_on, .experts_wide = e.m.experts.wide_mul1, .fa2_sliding = e.m.attn.fa2_sliding, .prompt4_fp8 = e.m.attn.prompt4_fp8, .ordered = ordered, .mul1_tiled = @import("experts.zig").prompt_mul1_all, .protocol = follow_protocol, .pass_rows = e.pass_rows });
++        return row_defaults.word(.{ .prompt_dense = e.m.prompt != null, .mix_pre = e.m.ops.pre_on, .experts_wide = e.m.experts.wide_mul1, .fa2_sliding = e.m.attn.fa2_sliding, .prompt4_fp8 = e.m.attn.prompt4_fp8, .ordered = ordered, .mul1_tiled = @import("experts.zig").prompt_mul1_all, .mul1_from128 = @import("experts.zig").prompt_mul1 and !@import("experts.zig").prompt_mul1_all, .protocol = follow_protocol, .pass_rows = e.pass_rows });
+     }
+ 
+     /// Made once at init (Engine.prepareLogprobs), never between a chunk's dispatch and its gathers: a rank that failed
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 5b22e4e..6701800 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -128,7 +128,7 @@ fn promptWidth(k2: u32) ?usize {
+ 
+ /// TF_INKLING2_EXL3_PROMPT_MUL1 (default 0): mul1 layers take the tiled prompt kernels too (Kernels.load sets it).
+ pub var prompt_mul1: bool = false;
+-/// TF_INKLING2_EXL3_PROMPT_MUL1_ALL (default 1 since 0113; implies PROMPT_MUL1): mul1 layers take the tiled kernels at
++/// TF_INKLING2_EXL3_PROMPT_MUL1_ALL (default 1 at four ranks without drafts, else 0: 0116/0117, Engine.init; implies PROMPT_MUL1): mul1 layers take the tiled kernels at
+ /// every row count, decode rows included, so a row's expert sums never depend on its call's rows (the tiled and the
+ /// 16-member grouped kernels differ in their last bits). 0: the 16-member grouped kernels below 128 rows, and at every
+ /// row count unless TF_INKLING2_EXL3_PROMPT_MUL1=1 (which keeps the tiled kernels from 128 rows).
+diff --git a/zig/src/families/inkling2/row_defaults.zig b/zig/src/families/inkling2/row_defaults.zig
+index b72660b..e604b69 100644
+--- a/zig/src/families/inkling2/row_defaults.zig
++++ b/zig/src/families/inkling2/row_defaults.zig
+@@ -23,6 +23,25 @@ pub fn mul1TiledDefault(world: usize, drafts: bool) bool {
+     return world >= 4 and !drafts;
+ }
+ 
++/// The mul1 expert kernel choice: `prompt_mul1` (mul1 calls of prompt_from rows or more on the tiled kernels) and `all`
++/// (the tiled kernels at every row count).
++pub const Mul1Kernels = struct { prompt_mul1: bool, all: bool };
++
++/// Kernels.load's choice: it loads the mul1 tiled kernels when TF_INKLING2_EXL3_PROMPT_MUL1=1 or
++/// TF_INKLING2_EXL3_PROMPT_MUL1_ALL is not 0 (it reads ALL with default 1, before the rank count and drafts are known).
++pub fn mul1Loaded(from128: bool, all_at_load: bool) Mul1Kernels {
++    const loaded = from128 or all_at_load;
++    return .{ .prompt_mul1 = loaded, .all = loaded and all_at_load };
++}
++
++/// Engine.init's final choice once ALL is resolved with mul1TiledDefault (`all`): when ALL is off and
++/// TF_INKLING2_EXL3_PROMPT_MUL1 is not set, the tiled kernels are off at every row count too, as with an explicit
++/// TF_INKLING2_EXL3_PROMPT_MUL1_ALL=0 (0117: 0116 cleared only `all`, which left the tiled kernels from 128 rows, a
++/// mix that is not row-invariant, and the 4096-row passes).
++pub fn mul1Final(loaded: Mul1Kernels, all: bool, from128: bool) Mul1Kernels {
++    return .{ .prompt_mul1 = loaded.prompt_mul1 and (all or from128), .all = loaded.prompt_mul1 and all };
++}
++
+ pub const Settings = struct {
+     prompt_dense: bool,
+     mix_pre: bool,
+@@ -31,17 +50,19 @@ pub const Settings = struct {
+     prompt4_fp8: bool,
+     ordered: bool,
+     mul1_tiled: bool = false, // TF_INKLING2_EXL3_PROMPT_MUL1_ALL in effect (0113)
++    mul1_from128: bool = false, // the mul1 tiled kernels from 128 rows (experts.prompt_mul1) (0117)
+     protocol: u64,
+     pass_rows: u64,
+ };
+ 
+ /// bit 0 PROMPT_DENSE, 1 MIX_PRE, 2 EXPERTS_WIDE, 3 FA2_SLIDING, 4 PROMPT4_FP8, 5 ORDERED_EXCHANGE, 6 the mul1 tiled
+-/// expert kernels at every row count; bits 8..15 the follow
++/// expert kernels at every row count, 7 the mul1 tiled kernels from 128 rows; bits 8..15 the follow
+ /// protocol; bits 16.. the prompt pass rows.
+ pub fn word(s: Settings) u64 {
+     return @as(u64, @intFromBool(s.prompt_dense)) | @as(u64, @intFromBool(s.mix_pre)) << 1 |
+         @as(u64, @intFromBool(s.experts_wide)) << 2 | @as(u64, @intFromBool(s.fa2_sliding)) << 3 |
+         @as(u64, @intFromBool(s.prompt4_fp8)) << 4 | @as(u64, @intFromBool(s.ordered)) << 5 | @as(u64, @intFromBool(s.mul1_tiled)) << 6 |
++        @as(u64, @intFromBool(s.mul1_from128)) << 7 |
+         (s.protocol & 0xff) << 8 | s.pass_rows << 16;
+ }
+ 
+@@ -72,10 +93,34 @@ test "mul1 tiled default: four ranks without drafts only" {
+     try std.testing.expect(!mul1TiledDefault(1, false));
+ }
+ 
++test "mul1 kernels: an unset ALL resolved off (two ranks, or drafts) equals an explicit ALL=0; on equals ALL=1" {
++    const env = @import("sys").environment;
++    for ([_]bool{ false, true }) |from128| for ([_]usize{ 2, 4 }) |world| for ([_]bool{ false, true }) |drafts| {
++        // unset: Kernels.load reads ALL as 1, Engine.init resolves it from the rank count and drafts
++        const unset_load = mul1Loaded(from128, try env.value(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", null, true));
++        const want = mul1TiledDefault(world, drafts);
++        const unset = mul1Final(unset_load, try env.value(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", null, want), from128);
++        // explicit: both reads see the same value
++        const raw: []const u8 = if (want) "1" else "0";
++        const exp_load = mul1Loaded(from128, try env.value(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", raw, true));
++        const explicit = mul1Final(exp_load, try env.value(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", raw, want), from128);
++        try std.testing.expectEqual(explicit, unset);
++        try std.testing.expectEqual(want, unset.all);
++        try std.testing.expectEqual(want or from128, unset.prompt_mul1);
++        // 0117's negative control: 0116's rule (prompt_mul1 left as loaded) differs from ALL=0 when the default is off
++        if (!want and !from128) try std.testing.expect(unset_load.prompt_mul1 != explicit.prompt_mul1);
++        // an explicit value wins over the default either way
++        for ([_][]const u8{ "0", "1" }) |r| {
++            const e1 = mul1Final(mul1Loaded(from128, try env.value(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", r, true)), try env.value(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", r, want), from128);
++            try std.testing.expectEqual(r[0] == '1', e1.all);
++        }
++    };
++}
++
+ test "settings word: each switch its own bit, the protocol and pass rows above, distinct words for distinct settings" {
+     const base: Settings = .{ .prompt_dense = false, .mix_pre = false, .experts_wide = false, .fa2_sliding = false, .prompt4_fp8 = false, .ordered = false, .protocol = 2, .pass_rows = 2048 };
+     try std.testing.expectEqual(@as(u64, 2 << 8 | 2048 << 16), word(base));
+-    const fields = .{ "prompt_dense", "mix_pre", "experts_wide", "fa2_sliding", "prompt4_fp8", "ordered", "mul1_tiled" };
++    const fields = .{ "prompt_dense", "mix_pre", "experts_wide", "fa2_sliding", "prompt4_fp8", "ordered", "mul1_tiled", "mul1_from128" };
+     inline for (fields, 0..) |name, bit| {
+         var s = base;
+         @field(s, name) = true;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index a15f1e1..30caff8 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -223,7 +223,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows (planned per row count), so a row's bits do not depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on; GB10 cut: prefill +6..9%, decode +1..16%), else 1)" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mul1 expert calls of 128 rows or more take the 64-member tiled prompt kernels on the mul1 codebook, tf_exl3_prompt_*_mul1; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank: 1 at four ranks without drafts, else 0 (0116; at TP=2 with DSpark the verify windows' 8-row calls cost decode 8-14% for 2.5x prefill, 12-14) (12-13, full cand-4.0 at TP=4, fp8 KV: prefill 8K/32K 814/816 -> 1675/1584 tok/s, decode x1/x4 unchanged, WikiText NLL vs the nf8192 golden +0.548% vs +0.427%, a reorder-scale shift; +0.53 GiB a rank); 0: the 16-member grouped kernels, from 128 rows still the tiled ones if TF_INKLING2_EXL3_PROMPT_MUL1=1)" },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank: 1 at four ranks without drafts, else 0, and then, as with an explicit 0, the grouped kernels at every row count unless TF_INKLING2_EXL3_PROMPT_MUL1=1 (0116, 0117; at TP=2 with DSpark the verify windows' 8-row calls cost decode 8-14% for 2.5x prefill, 12-14) (12-13, full cand-4.0 at TP=4, fp8 KV: prefill 8K/32K 814/816 -> 1675/1584 tok/s, decode x1/x4 unchanged, WikiText NLL vs the nf8192 golden +0.548% vs +0.427%, a reorder-scale shift; +0.53 GiB a rank); 0: the 16-member grouped kernels, from 128 rows still the tiled ones if TF_INKLING2_EXL3_PROMPT_MUL1=1)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_EXL3_PROMPT_MUL1_ALL: mul1 expert calls of 16 rows or fewer take decode-shaped kernels, a warp a weight tile over all of K in the tiled kernels' order, so the tiled kernels' bits at the grouped decode kernel's warp count; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_STAGE_TIMES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, profiling only: prompt calls of 512 rows or more log each layer stage's summed time from timing events on the main stream; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 0: on GB10 the 16-member items are faster, prefill +66% on a 6-layer cut and +37..40% on the full model at TP=4 (8K 648 -> 885, 32K 633 -> 887 tok/s), decode and NLL bits unchanged)" },
+-- 
+2.53.0
+

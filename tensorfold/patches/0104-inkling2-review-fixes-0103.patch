@@ -1,0 +1,221 @@
+From 4ad6e2b24bc0348e080172f8a21150f8e169a0b9 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:27:26 -0700
+Subject: [PATCH] 0104 inkling2 review fixes (Codex on 0103): follower ids made
+ at open, ready binds every TF_INKLING2_* setting, R_WHOLE on by default, flag
+ docs
+
+- Engine.prepareLogprobs (at open, before ready) also makes a follower's chunk-id buffer (capacity); follow() takes
+  it and refuses to start without it.
+- readyDigest binds Engine.envWord: every set TF_INKLING2_* setting except RANK and WORLD, hashed without regard to
+  order, beside settingsWord's effective values: ranks whose collective path, sampler or precision settings differ
+  refuse at ready (refusal text says so).
+- TF_INKLING2_EXL3_R_WHOLE defaults to 1: it acts only where a rank's wr_du cut is off 128 columns (TP=4 EXL3 dense),
+  which would otherwise refuse the pack; the same bits as one rank.
+- Registry defaults corrected for EXL3_PROMPT_MXFP8 (1; mcg only), EXL3_NO_SLOT_ROWS, KAPPA_FIXED, RESNORM_PARTS_C (1).
+Not changed: snap_cut_invariant stays a compile-time true; on int4 KV without FA2_SLIDING=0 PROMPT4_FP8=0, or on
+non-mul1 checkpoints without PROMPT_DENSE=0 MIX_PRE=0, a resumed prompt can differ in its last bits (documented, 0103).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig       | 21 ++++++++++++++++
+ zig/src/families/inkling2/follow.zig       |  8 +++----
+ zig/src/families/inkling2/native.zig       | 28 ++++++++++++----------
+ zig/src/families/inkling2/pack_weights.zig |  2 +-
+ zig/src/platform/environment.zig           | 10 ++++----
+ 5 files changed, 46 insertions(+), 23 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index e9a0c62..03212ae 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -123,6 +123,7 @@ pub const Engine = struct {
+     lp_rec: []f64 = &.{}, // this rank's partials (lp_rows x prompt_score.rec_words), then its counts (lp_rows)
+     lp_all: []f64 = &.{}, // every rank's (world x the same)
+     lp_gather: ?cuda.DeviceBuffer = null, // world > 1: the partials' gather (this rank's, then every rank's)
++    follow_ids: []u32 = &.{}, // a follower's chunk ids (capacity), made at open with the logprob buffers
+     lp_words: [lp_rows * logprob.words]u32 = undefined, // rank 0: a head pass's prompt rows (no allocation on the fill thread)
+     window_k: ?u8 = null, // set around a verify whose windows want logprob rows (lanes, follow): every rank gathers
+     window_words: [shared_rows * logprob.words]u32 = undefined, // rank 0: the verify's rows, in its row order
+@@ -259,6 +260,7 @@ pub const Engine = struct {
+         if (e.lp_host.len > 0) std.heap.page_allocator.free(e.lp_host);
+         if (e.lp_rec.len > 0) std.heap.page_allocator.free(e.lp_rec);
+         if (e.lp_all.len > 0) std.heap.page_allocator.free(e.lp_all);
++        if (e.follow_ids.len > 0) std.heap.page_allocator.free(e.follow_ids);
+         for ([_]?cuda.DeviceBuffer{ e.sites, e.backup, e.taps_p, e.taps_d, e.held, e.prompt_logits }) |b| if (b) |x| {
+             var y = x;
+             y.free();
+@@ -520,6 +522,25 @@ pub const Engine = struct {
+     pub fn prepareLogprobs(e: *Engine) !void {
+         if (e.lp_logits == null) e.lp_logits = try cuda.DeviceBuffer.alloc(e.d, lp_rows * e.w.share.vocab.len() * 4);
+         try e.lpHost();
++        if (e.follow_ids.len == 0 and e.w.share.rank != 0) e.follow_ids = try std.heap.page_allocator.alloc(u32, e.capacity);
++    }
++
++    /// Every set TF_INKLING2_* setting but the rank's place (RANK, WORLD), hashed without regard to order: ranks
++    /// started alike agree, and a rank whose collective path, sampler or precision settings differ refuses at ready.
++    pub fn envWord() u64 {
++        const env = @import("sys").environment;
++        var acc: u64 = 0;
++        for (env.rules) |r| {
++            if (r.scope != .inkling2 or std.mem.eql(u8, r.name, "TF_INKLING2_RANK") or std.mem.eql(u8, r.name, "TF_INKLING2_WORLD")) continue;
++            const v = env.rawText(r.name) orelse continue;
++            if (v.len == 0) continue; // blank reads as unset
++            var h = std.hash.Wyhash.init(0);
++            h.update(r.name);
++            h.update("=");
++            h.update(v);
++            acc ^= h.final();
++        }
++        return acc;
+     }
+ 
+     /// The effective settings every rank must share, for the ready agreement (native.readyDigest): bit 0 PROMPT_DENSE,
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 5815077..af3dbb7 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -352,9 +352,9 @@ fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
+ /// A rank other than 0 runs rank 0's steps until it ends (rank 0 decides cancels before it sends a step).
+ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+     cuda.tp_watch.sleep(e.io);
+-    // a chunk's prompt ids (its rows and the token after them): the longest prompt the engine takes, made once
+-    const follow_ids = try e.gpa.alloc(u32, e.capacity);
+-    defer e.gpa.free(follow_ids);
++    // a chunk's prompt ids (its rows and the token after them): made at open, before ready (Engine.prepareLogprobs)
++    const follow_ids = e.follow_ids;
++    if (follow_ids.len < e.capacity) return error.Inkling2LogprobsUnprepared;
+     while (true) {
+         const step = try link.receive();
+         const h = step.h;
+@@ -366,7 +366,7 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+             .chunk => {
+                 // the prompt's ids past this chunk are not needed here (the chunk's own rows carry its positions),
+                 // but for prompt_logprobs the token after it: its last row's pick
+-                // made once before the loop (follow_ids): nothing allocates between rank 0's dispatch and the collectives
++                // made at open (follow_ids): nothing allocates between rank 0's dispatch and the collectives
+                 if (h.a > follow_ids.len) return error.BadStep;
+                 const ids = follow_ids[0..h.a];
+                 @memset(ids, 0);
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 2bae68d..e59eee4 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -161,7 +161,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     try own.e.prepareLogprobs(); // before ready: no rank allocates between a chunk's dispatch and its gathers
+     const hashing = content.?;
+     content = null;
+-    own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o), own.e.settingsWord());
++    own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o), own.e.settingsWord(), engine.Engine.envWord());
+     try load_cache.finishAfter(.{ io, own.e.checkpoint_digest }, cuda.tp_watch.ready);
+     // rank 0 admits by the smallest room of the ranks
+     var peer: ?Peer = null;
+@@ -341,13 +341,14 @@ pub fn kvFormat(o: Options) u64 {
+     return if (o.kv4) 2 else @intFromBool(o.kv8);
+ }
+ 
+-pub fn readyDigest(shards: [32]u8, c: *const cfg.Config, cap: usize, lim: ?pictures.Limits, kv: u64, settings: u64) [32]u8 {
++pub fn readyDigest(shards: [32]u8, c: *const cfg.Config, cap: usize, lim: ?pictures.Limits, kv: u64, settings: u64, env_word: u64) [32]u8 {
+     var h = std.crypto.hash.sha2.Sha256.init(.{});
+     h.update(&shards);
+     c.hash(&h);
+     const shape = [4]u64{ cap, if (lim) |l| l.image_tokens else 0, if (lim) |l| l.max_images else 0, kv };
+     h.update(std.mem.sliceAsBytes(&shape));
+     if (settings != 0) h.update(std.mem.asBytes(&settings)); // Engine.settingsWord: row switches + follow protocol
++    if (env_word != 0) h.update(std.mem.asBytes(&env_word)); // Engine.envWord: every set TF_INKLING2_* but RANK/WORLD
+     return h.finalResult();
+ }
+ 
+@@ -358,7 +359,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.UnexpectedInkling2Tensor => "a tensor is not stored as the Inkling 2 EXL3 pack stores it (the log names it)",
+         error.NotExl3 => "Inkling 2 on CUDA reads EXL3 packs: config.json needs a quantization_config with quant_method exl3",
+         error.UnsupportedExl3 => "this EXL3 checkpoint is neither an exllamav3 1.x pack on mul1 nor mcg routed experts beside BF16 dense weights, the forms validated here",
+-        error.CheckpointBytesDiffer => "the two ranks' packs or settings differ: copy the same pack to both hosts and start both alike",
++        error.CheckpointBytesDiffer => "the ranks' packs or settings differ (every TF_INKLING2_* setting but RANK and WORLD counts): copy the same pack to every host and start every rank alike",
+         error.NoVision => "images need --vision on both ranks (rank 0 runs the tower from the pack's vision.safetensors)",
+         error.ImagePlaceholders => "the prompt's image placeholders do not match its pictures",
+         error.ImageTooLarge => pictures.Offer.explain(error.ImageTooLarge).?,
+@@ -426,16 +427,17 @@ test "native: the ready digest binds the config the engine runs, so a config-onl
+     const b = try cfg.parse(gpa, other);
+     try std.testing.expect(a.eps != b.eps);
+     const shards: [32]u8 = @splat(7);
+-    const base = readyDigest(shards, &a, capacity(131072), null, 0, 0);
+-    try std.testing.expectEqual(base, readyDigest(shards, &try cfg.parse(gpa, text), capacity(131072), null, 0, 0));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &b, capacity(131072), null, 0, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(1048576), null, 0, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), .{ .image_tokens = 1024, .max_images = 8 }, 0, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(@splat(8), &a, capacity(131072), null, 0, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), null, 1, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0), &readyDigest(shards, &a, capacity(131072), null, 2, 0)));
++    const base = readyDigest(shards, &a, capacity(131072), null, 0, 0, 0);
++    try std.testing.expectEqual(base, readyDigest(shards, &try cfg.parse(gpa, text), capacity(131072), null, 0, 0, 0));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &b, capacity(131072), null, 0, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(1048576), null, 0, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), .{ .image_tokens = 1024, .max_images = 8 }, 0, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(@splat(8), &a, capacity(131072), null, 0, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), null, 1, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0, 0), &readyDigest(shards, &a, capacity(131072), null, 2, 0, 0)));
+     // the effective row switches and the follow protocol: ranks that differ in either refuse at ready
+-    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0x200), &readyDigest(shards, &a, capacity(131072), null, 1, 0x203)));
+-    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0x100), &readyDigest(shards, &a, capacity(131072), null, 1, 0x200)));
++    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0x200, 0), &readyDigest(shards, &a, capacity(131072), null, 1, 0x203, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0x100, 0), &readyDigest(shards, &a, capacity(131072), null, 1, 0x200, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0x200, 0), &readyDigest(shards, &a, capacity(131072), null, 1, 0x200, 0x1234)));
+     try std.testing.expectEqual(@as(u64, 2), kvFormat(.{ .context = 1, .drafts = false, .kv8 = true, .kv4 = true }));
+ }
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 2444696..c524d6d 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -450,7 +450,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+         break :blk p;
+     };
+     var w: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = undefined, .is_modelopt = is_modelopt, .bf16_dense = bf16_dense, .padded_vocab = padded };
+-    w.exl3_r_whole = !bf16_dense and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_R_WHOLE", false);
++    w.exl3_r_whole = !bf16_dense and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_R_WHOLE", true); // only acts off the 128-column cut (TP=4)
+     w.mul1 = book == .mul1;
+     if (w.exl3_r_whole) std.log.info("inkling2: TF_INKLING2_EXL3_R_WHOLE=1: an EXL3 wr_du off the 128-column cut is held whole and its rank columns copied out (the same bits as one rank)", .{});
+     if ((f8.dense or f8.head) and (!bf16_dense or f8.k == null)) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 32e057e..79f1e98 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -191,7 +191,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .inkling2, .kind = .u32, .forms = "2048 or 4096: the most rows one prompt pass takes (the prompt cache keeps states on a 2,048-row grid either way, and a pass stops at a mark the cache wants); unset or blank is 4096 when TF_INKLING2_EXL3_FAST=1 and every layer's EXL3 experts take the tiled prompt kernels, else 2048" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_128", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tiled EXL3 mcg prompt calls of 3,072 rows and more take 128-member items, each expert's weights decoded once per 128 of its rows, the same bits; 0: 64-member items, measured faster on GB10; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PREFILL_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: prompt experts quantize activations to NVFP4 and run sm_121a block-scaled FP4 mma; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_EXL3_PROMPT_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_120+, lossy: EXL3 mcg prompt K4/K6 gate/up quantize shared rotated inputs to per-row UE8M0 E4M3 and run Blackwell m16n8k32 MXFP8 MMA; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_120+, lossy: EXL3 mcg prompt K4/K6 gate/up quantize shared rotated inputs to per-row UE8M0 E4M3 and run Blackwell m16n8k32 MXFP8 MMA; unset or blank is 1 (mcg packs only: mul1 packs never take it))" },
+     .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_Q4", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_80+ with DSpark FP8: compress DSpark's 5 layers and split draft head to group-128 symmetric INT4 with coalesced Tensor Core GEMM; drafts alone, target verifies every token; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_WALK_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark walkBatch in a CUDA graph keyed by (B, deepest_n); unset or blank is 1)" },
+@@ -219,7 +219,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_SHARED_IN", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt experts rotate each row once for every slot's gate and up when the layer shares one input scale, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_CHANCES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the split DSpark drafter computes each greedy draft's probability, logged with TF_INKLING2_VERIFY_TRACE; the picks are unchanged; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+-    .{ .name = "TF_INKLING2_EXL3_R_WHOLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: an EXL3 wr_du whose rank columns are off the 128-column cut, as at TP=4, is held whole and the rank's columns copied out of its output, the same bits as one rank; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_R_WHOLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: an EXL3 wr_du whose rank columns are off the 128-column cut, as at TP=4, is held whole and the rank's columns copied out of its output, the same bits as one rank; unset or blank is 1: it acts only where the cut is off 128 columns, which would otherwise refuse the pack)" },
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows (planned per row count), so a row's bits do not depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on; GB10 cut: prefill +6..9%, decode +1..16%), else 1)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 0: on GB10 the 16-member items are faster, prefill +66% on a 6-layer cut and +37..40% on the full model at TP=4 (8K 648 -> 885, 32K 633 -> 887 tok/s), decode and NLL bits unchanged)" },
+@@ -237,13 +237,13 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+-    .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: head-sized int8 row dots at 5 to 16 rows take kernels with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_DENSE_X", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mid-size int8 row dots at 4 rows and more take tf_ink2_q8dot_r4_c2_x, full block rows with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_ATTN_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's hold attention at 48 query rows a key head takes tf_ink2s_attn_f, the query and complete-tile key counts fixed and conflict-free key rows; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_ATTN_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: Tensor Core DSpark hold attention for <= 48 query rows a key head, tf_ink2s_attn_tc; unset or blank is 1)" },
+-    .{ .name = "TF_INKLING2_KAPPA_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's Markov-head context at 7 rows and hidden 4608 takes tf_ink2s_kappa_r7, the row count and width fixed at compile time; the same bits; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_RESNORM_PARTS_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's split-projection residual norm at two ranks and hidden 4608 takes tf_ink2s_resnorm_parts_c, each column kept in a register between passes; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_KAPPA_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's Markov-head context at 7 rows and hidden 4608 takes tf_ink2s_kappa_r7, the row count and width fixed at compile time; the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_RESNORM_PARTS_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's split-projection residual norm at two ranks and hidden 4608 takes tf_ink2s_resnorm_parts_c, each column kept in a register between passes; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_CL_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode mixes at C = 4608 take tf_ink2_mix_cl_c4608, nine columns a thread fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 take tf_ink2_mix_rows_pre_c, each column's blend kept in registers between the sum of squares and the output; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_V", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 and nq 1 or 3 take vectorized multi-query tf_ink2_mix_rows_pre_v1/v3; unset or blank is 1)" },
+-- 
+2.53.0
+

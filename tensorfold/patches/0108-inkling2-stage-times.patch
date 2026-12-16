@@ -1,0 +1,146 @@
+From e3a26c9176725ceda81ced47c011ee355e1ffc0e Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:00:04 -0700
+Subject: [PATCH 108/108] 0108 inkling2: TF_INKLING2_STAGE_TIMES (profiling,
+ default 0): per-stage prompt-call times from timing events
+
+A prompt call of 512 rows or more records timing events on the main stream at each layer's stage boundaries (mix,
+projections, attention, o + exchange, mlp mix + route, experts, exchange + conv) and logs one line of sums per call.
+nsys/CUPTI tracing returns no CUDA data in our GB10 containers (RmProfilingAdminOnly=1), so this is the profiler.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/forward.zig     |  9 ++++++
+ zig/src/families/inkling2/stage_times.zig | 39 +++++++++++++++++++++++
+ zig/src/platform/environment.zig          |  1 +
+ 3 files changed, 49 insertions(+)
+ create mode 100644 zig/src/families/inkling2/stage_times.zig
+
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index bbcf4e2..607b3b2 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1246,6 +1246,8 @@ pub const Forward = struct {
+         const conv_segs = base + lay.conv;
+         const streams = p.ni;
+         try ops.embed(k, s, base, n, f.w.embed, f.w.embed_norm, b.x, h, c.eps);
++        @import("stage_times.zig").begin(f.d, s, n, f.decode);
++        defer @import("stage_times.zig").end(n);
+         if (f.images) |im| try vision.splice(f.d, s, c.hidden, im.rows, im.spans, im.lo, im.lo + n, b.x);
+         var nb: usize = 0;
+         const hd: usize = c.head_dim;
+@@ -1273,6 +1275,7 @@ pub const Forward = struct {
+             mix.norm = l.norms;
+             const pre: ?MixPlan = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.? else null;
+             try ops.mixWith(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0);
++            @import("stage_times.zig").mark(f.d, s, 1);
+             const xq = b.normed;
+             const xk = if (global) b.normed + n * h * 2 else xq;
+             const xv = if (global) b.normed + 2 * n * h * 2 else xq;
+@@ -1340,6 +1343,7 @@ pub const Forward = struct {
+                 },
+                 else => {},
+             };
++            @import("stage_times.zig").mark(f.d, s, 2);
+             const cv = st.conv[i];
+             const hs = f.hist;
+             var lay_i = f.shape.layer(c, i);
+@@ -1383,6 +1387,7 @@ pub const Forward = struct {
+                 }
+             }
+             const ar_bf16 = f.canRoceAr(n);
++            @import("stage_times.zig").mark(f.d, s, 3);
+             if (mxfp8_o and ar_bf16) {
+                 const g = &f.m.bf16_gemm.?;
+                 const wo = a.o.q8;
+@@ -1403,6 +1408,7 @@ pub const Forward = struct {
+                 try f.exchange.nccl.group.?.allReduceBf16(s, b.ao, b.ao, n * h * 2);
+                 break :blk .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
+             } else try f.summed(b.ao, n, b.moe);
++            @import("stage_times.zig").mark(f.d, s, 4);
+             const boundary = i % c.block_layers == 0;
+             if (boundary) {
+                 if (nb == ops.max_blocks) return error.Inkling2Blocks;
+@@ -1425,6 +1431,7 @@ pub const Forward = struct {
+                 try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             }
++            @import("stage_times.zig").mark(f.d, s, 5);
+             const out = f.slot(b.moe, n);
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+             var pending: ?experts.Combine = null;
+@@ -1459,11 +1466,13 @@ pub const Forward = struct {
+                 },
+                 else => {},
+             };
++            @import("stage_times.zig").mark(f.d, s, 6);
+             const mo: Parts = if (moe_is_bf16) blk: {
+                 try f.exchange.nccl.group.?.allReduceBf16(f.stream, out, b.moe, n * h * 2);
+                 break :blk .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
+             } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
++            @import("stage_times.zig").mark(f.d, s, 7);
+         }
+         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
+         if (f.skip_logits and f.taps == null) return; // nothing draws from this call's rows
+diff --git a/zig/src/families/inkling2/stage_times.zig b/zig/src/families/inkling2/stage_times.zig
+new file mode 100644
+index 0000000..d5468d2
+--- /dev/null
++++ b/zig/src/families/inkling2/stage_times.zig
+@@ -0,0 +1,39 @@
++//! TF_INKLING2_STAGE_TIMES=1 (profiling only): a prompt call of 512 rows or more records timing events on the main
++//! stream at each layer's stage boundaries; when the call ends, one log line sums each stage over the layers.
++//! Side-stream work shows in the stage whose main-stream wait it ends.
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const names = [_][]const u8{ "start", "mix1", "proj", "attn", "o+reduce", "mix2+route", "experts", "reduce+conv" };
++const max_marks = 1 + 64 * 7;
++var enabled: ?bool = null;
++var pool: [max_marks]?cuda.Event = @splat(null);
++var ids: [max_marks]u8 = undefined;
++var count: usize = 0;
++var active = false;
++
++pub fn begin(d: *const cuda.Driver, s: cuda.Stream, rows: usize, decode: bool) void {
++    if (enabled == null) enabled = @import("sys").environment.read(bool, "TF_INKLING2_STAGE_TIMES", false) catch false;
++    active = enabled.? and !decode and rows >= 512;
++    count = 0;
++    if (active) mark(d, s, 0);
++}
++
++pub fn mark(d: *const cuda.Driver, s: cuda.Stream, id: u8) void {
++    if (!active or count >= max_marks) return;
++    if (pool[count] == null) pool[count] = cuda.Event.init(d, true) catch return;
++    pool[count].?.record(s) catch return;
++    ids[count] = id;
++    count += 1;
++}
++
++pub fn end(rows: usize) void {
++    if (!active or count < 2) return;
++    active = false;
++    pool[count - 1].?.synchronize() catch return;
++    var sum: [names.len]f64 = @splat(0);
++    for (1..count) |j| sum[ids[j]] += cuda.Event.elapsedMs(pool[j - 1].?, pool[j].?) catch 0;
++    var total: f64 = 0;
++    for (sum) |v| total += v;
++    std.log.info("STAGE rows={d} layers-total {d:.2} ms: mix1 {d:.2} proj {d:.2} attn {d:.2} o+reduce {d:.2} mix2+route {d:.2} experts {d:.2} reduce+conv {d:.2}", .{ rows, total, sum[1], sum[2], sum[3], sum[4], sum[5], sum[6], sum[7] });
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 7b357e7..8fb77fc 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -223,6 +223,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows (planned per row count), so a row's bits do not depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on; GB10 cut: prefill +6..9%, decode +1..16%), else 1)" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mul1 expert calls of 128 rows or more take the 64-member tiled prompt kernels on the mul1 codebook, tf_exl3_prompt_*_mul1; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_STAGE_TIMES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, profiling only: prompt calls of 512 rows or more log each layer stage's summed time from timing events on the main stream; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 0: on GB10 the 16-member items are faster, prefill +66% on a 6-layer cut and +37..40% on the full model at TP=4 (8K 648 -> 885, 32K 633 -> 887 tok/s), decode and NLL bits unchanged)" },
+     .{ .name = "TF_INKLING2_ATTN_FOLD_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: global attention folds its key chunks in order for every call, decode and prompt alike; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 1)" },
+-- 
+2.53.0
+

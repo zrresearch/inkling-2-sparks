@@ -1,0 +1,422 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 4c391b8..0ac7d89 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -12,6 +12,7 @@ const vision = @import("vision.zig");
+ const image = @import("image.zig");
+ const pictures = @import("pictures.zig");
+ const modelopt = @import("modelopt.zig");
++const logprob = @import("lanes").logprob;
+ 
+ /// Rows a prompt chunk holds (the prompt cache's mark grid) and a stream's window at most: the pending row and
+ /// seven drafts (DSpark's block_size).
+@@ -53,6 +54,14 @@ const Cut = struct { row0: usize = 0, base: usize = 0, rows: usize = 0, gen: u64
+ /// A slot's own tapped rows (rank 0 with a drafter): positions [at, at + rows) in `Engine.held`.
+ const Held = struct { at: u64 = 0, rows: usize = 0 };
+ 
++/// prompt_logprobs for the bound slot's prompt (lanes' Stream.prompt_logprobs): `k` alternatives a row; rank 0 holds
++/// the reader of each pass's rows (lanes.logprob words, the picks they score); the other ranks take part in the gather.
++pub const PromptWant = struct { k: u8 = 0, reader: ?Reader = null };
++pub const Reader = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, words: []const u32, picks: []const u32) anyerror!void };
++
++/// Rows a prompt_logprobs pass takes: the sampler gathers whole rows this many at a time.
++pub const lp_rows = shared_rows;
++
+ pub const Engine = struct {
+     gpa: std.mem.Allocator,
+     io: std.Io,
+@@ -101,6 +110,14 @@ pub const Engine = struct {
+     taps_d: ?cuda.DeviceBuffer = null,
+     held: ?cuda.DeviceBuffer = null,
+     prompt_logits: ?cuda.DeviceBuffer = null, // per-slot last prompt row's fp32 logits [slots][vocab_shard], for firstMasked
++    prompt_logprobs: ?PromptWant = null, // set around a prefill that scores its prompt rows (lanes, follow)
++    first_k: ?u8 = null, // the first token's logprob row with `k` alternatives (a stream with logprobs)
++    first_words: [logprob.words]u32 = undefined, // rank 0: that row, made at the prompt's end
++    lp_bufs: ?fw.Buffers = null, // prompt_logprobs passes: lp_rows rows, every row's logits (made at first use)
++    lp_shape: fw.Shape = undefined,
++    lp_dev: ?cuda.DeviceBuffer = null, // picks (lp_rows u32) then words (lp_rows x logprob.words u32)
++    window_k: ?u8 = null, // set around a verify whose windows want logprob rows (lanes, follow): every rank gathers
++    window_words: [shared_rows * logprob.words]u32 = undefined, // rank 0: the verify's rows, in its row order
+     helds: []Held = &.{},
+     chunk_slot: u32 = 0,
+     chunk_at: u64 = 0,
+@@ -225,6 +242,8 @@ pub const Engine = struct {
+         e.smp.deinit();
+         e.gpa.free(e.picks_host);
+         e.picks.free();
++        if (e.lp_bufs) |*b| b.deinit();
++        if (e.lp_dev) |*b| b.free();
+         for ([_]?cuda.DeviceBuffer{ e.sites, e.backup, e.taps_p, e.taps_d, e.held, e.prompt_logits }) |b| if (b) |x| {
+             var y = x;
+             y.free();
+@@ -421,6 +440,7 @@ pub const Engine = struct {
+         const st = &e.st.?;
+         if (ids.len == 0 or ids.len + window_rows >= e.capacity) return error.PromptTooLong;
+         if (start >= ids.len or rows == 0 or rows > e.pass_rows) return error.BadChunk;
++        if (e.prompt_logprobs) |want| return e.prefillLogprobs(ids, start, rows, want);
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
+         const end = @min(ids.len, start + rows);
+@@ -459,9 +479,109 @@ pub const Engine = struct {
+         }
+         var t: [1]u32 = undefined;
+         try e.draw(&e.bp, 0, 1, ids.len, e.seqs[e.slot].sampling, &t); // the last row's logits sit at row 0
++        if (e.first_k) |k| try e.firstRow(&e.bp, 0, t[0], k);
++        return t[0];
++    }
++
++    /// prefillChunk for a stream with prompt_logprobs: passes of lp_rows rows on lp_bufs, every row's logits made
++    /// whole (the sampler's gather) and scored against the next prompt token (rank 0's reader). Cache resumes are off
++    /// for such streams (lanes), and the passes are all lp_rows wide: the rows' bits are this path's own.
++    fn prefillLogprobs(e: *Engine, ids: []const u32, start: usize, rows: usize, want: PromptWant) !?u32 {
++        const st = &e.st.?;
++        if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
++        e.states.overwrite(e.slot, start);
++        const end = @min(ids.len, start + rows);
++        try st.ensurePages(e.slot, end + window_rows, &e.states);
++        try st.syncPageTable(e.stream);
++        const bl = try e.lpBuffers();
++        var at = start;
++        var n: usize = 0;
++        while (at < end) : (at += n) {
++            n = @min(end - at, lp_rows);
++            var g = e.forward(bl, e.lp_shape);
++            if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
++            if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
++            const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
++            e.gen += 1;
++            try g.run(st, &item);
++            try e.promptRows(want, bl, ids, at, n);
++        }
++        if (e.taps_on) {
++            e.chunk_slot = e.slot;
++            e.chunk_at = start;
++            e.chunk_rows = end - start;
++            e.chunk_gen = e.gen;
++            if (end == ids.len) try e.holdRows(e.slot, e.taps_p.?.ptr, end - 1 - start, end - 1, 1);
++        }
++        if (end < ids.len) return null;
++        const last = n - 1; // the prompt's last row in the last pass
++        if (e.prompt_logits) |pl| {
++            const bytes = e.w.share.vocab.len() * 4;
++            try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(pl.ptr + e.slot * bytes, bl.logits.ptr + last * bytes, bytes, e.stream.handle), "cuMemcpyDtoDAsync");
++        }
++        var t: [1]u32 = undefined;
++        try e.draw(bl, last, 1, ids.len, e.seqs[e.slot].sampling, &t);
++        if (e.first_k) |k| try e.firstRow(bl, last, t[0], k);
+         return t[0];
+     }
+ 
++    fn lpBuffers(e: *Engine) !*fw.Buffers {
++        if (e.lp_bufs == null) {
++            e.lp_shape = e.shape_p;
++            e.lp_shape.rows = lp_rows;
++            e.lp_shape.logit_rows = 0;
++            e.lp_bufs = try fw.Buffers.init(e.gpa, e.d, &e.w, e.lp_shape, null);
++        }
++        _ = try e.lpDev();
++        return &e.lp_bufs.?;
++    }
++
++    /// Picks (lp_rows u32) then logprob words (lp_rows rows): made at first use.
++    fn lpDev(e: *Engine) !cuda.DeviceBuffer {
++        if (e.lp_dev == null) e.lp_dev = try cuda.DeviceBuffer.alloc(e.d, lp_rows * 4 * (1 + logprob.words));
++        return e.lp_dev.?;
++    }
++
++    /// A pass's `n` rows of logits (bl, from row 0; this rank's columns) made whole on rank 0 (bf16, the sampler's
++    /// gather: every rank runs it) and, on rank 0, scored against the next prompt tokens into the reader.
++    fn promptRows(e: *Engine, want: PromptWant, bl: *fw.Buffers, ids: []const u32, at: usize, n: usize) !void {
++        const sh = e.w.share;
++        const nv = sh.vocab.len();
++        const real = @min(nv, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
++        try ops.tobf(&e.m.ops, e.stream, bl.logits.ptr, n, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
++        try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, n);
++        const reader = want.reader orelse return; // the other ranks: the gather only
++        const m = @min(n, ids.len -| (at + 1)); // rows whose next token is in the prompt
++        if (m == 0) return;
++        const dev = e.lp_dev.?;
++        const picks = ids[at + 1 ..][0..m];
++        try dev.upload(0, std.mem.sliceAsBytes(picks));
++        const out = dev.ptr + lp_rows * 4;
++        try e.smp.logprobRows(e.stream, e.smp.full.ptr, m, dev.ptr, want.k, out);
++        try e.stream.synchronize();
++        const words = try e.gpa.alloc(u32, m * logprob.words);
++        defer e.gpa.free(words);
++        try cuda.memory.download(e.d, out, std.mem.sliceAsBytes(words));
++        try reader.call(reader.ctx, words, picks);
++    }
++
++    /// The first token's logprob row (row `row` of b's logits, the prompt's last), for a stream with logprobs: every
++    /// rank runs the gather; rank 0 keeps the words in first_words.
++    fn firstRow(e: *Engine, b: *fw.Buffers, row: usize, pick: u32, k: u8) !void {
++        const sh = e.w.share;
++        const nv = sh.vocab.len();
++        const real = @min(nv, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
++        try ops.tobf(&e.m.ops, e.stream, b.logits.ptr + row * nv * 4, 1, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
++        try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, 1);
++        if (sh.rank != 0) return;
++        const dev = try e.lpDev();
++        try dev.upload(0, std.mem.asBytes(&pick));
++        const out = dev.ptr + lp_rows * 4;
++        try e.smp.logprobRows(e.stream, e.smp.full.ptr, 1, dev.ptr, k, out);
++        try e.stream.synchronize();
++        try cuda.memory.download(e.d, out, std.mem.sliceAsBytes(&e.first_words));
++    }
++
+     /// The bound slot's prompt rows [start, start + rows) as one prompt pass on `bx` (a shape of its own with
+     /// logit_rows 0), every row's logits kept in bx.logits (this rank's vocab columns): tf-inkling2-engine's nll check.
+     /// The slot's state advances as prefillChunk's does; nothing is drawn.
+@@ -505,6 +625,36 @@ pub const Engine = struct {
+ 
+     /// Several streams' rows in one forward (each on its own slot), graphed.
+     pub fn verifyShared(e: *Engine, parts: []const Part, structured: bool) !void {
++        try e.verifySharedDraw(parts, structured);
++        if (e.window_k) |k| try e.windowRows(parts, k);
++    }
++
++    /// The verify's rows (e.bd.logits, parts' order) made whole and, on rank 0, scored against the drawn tokens into
++    /// window_words (logprob words a row): every rank runs the gather.
++    fn windowRows(e: *Engine, parts: []const Part, k: u8) !void {
++        const sh = e.w.share;
++        const nv = sh.vocab.len();
++        const real = @min(nv, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
++        var rows: usize = 0;
++        for (parts) |p| rows += p.ids.len;
++        try ops.tobf(&e.m.ops, e.stream, e.bd.logits.ptr, rows, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
++        try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, rows);
++        if (sh.rank != 0) return;
++        const dev = try e.lpDev();
++        var picks: [shared_rows]u32 = undefined;
++        var r: usize = 0;
++        for (parts) |p| {
++            @memcpy(picks[r..][0..p.ids.len], p.out[0..p.ids.len]);
++            r += p.ids.len;
++        }
++        try dev.upload(0, std.mem.sliceAsBytes(picks[0..rows]));
++        const out = dev.ptr + lp_rows * 4;
++        try e.smp.logprobRows(e.stream, e.smp.full.ptr, rows, dev.ptr, k, out);
++        try e.stream.synchronize();
++        try cuda.memory.download(e.d, out, std.mem.sliceAsBytes(e.window_words[0 .. rows * logprob.words]));
++    }
++
++    fn verifySharedDraw(e: *Engine, parts: []const Part, structured: bool) !void {
+         const st = &e.st.?;
+         if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
+         var items: [max_shared]fw.Item = undefined;
+@@ -525,7 +675,7 @@ pub const Engine = struct {
+             for (parts) |p| if (e.seqs[p.slot].sampling != null) break :blk false;
+             break :blk true;
+         };
+-        const fused_top1 = !structured and all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
++        const fused_top1 = !structured and e.window_k == null and all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
+         var f = e.forward(&e.bd, e.shape_d);
+         f.decode = true;
+         f.greedy_head = fused_top1;
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 3daad7f..20017e4 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -241,7 +241,9 @@ pub const Leader = struct {
+             const w = x.e.states.where(id) orelse return error.SnapshotStale;
+             if (w.at != start or w.slot != x.e.slot) return error.BadChunk;
+         } else if (start != 0 and start != x.e.pos()) return error.BadChunk;
+-        try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0 }, part);
++        // flags: 1 prompt_logprobs (every rank's passes gather their rows), 2 the first token's logprob row
++        const lpf: u32 = @as(u32, @intFromBool(x.e.prompt_logprobs != null)) | @as(u32, @intFromBool(x.e.first_k != null)) << 1;
++        try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0, .flags = lpf }, part);
+         if (from) |id| try x.e.restoreState(id);
+         return x.e.prefillChunk(ids, start, rows);
+     }
+@@ -265,7 +267,9 @@ pub const Leader = struct {
+             @memcpy(buf[n..][0..p.ids.len], p.ids);
+             n += p.ids.len;
+         }
+-        try x.send(.{ .kind = @backingInt(Kind.shared), .depth = @intCast(parts.len), .flags = @intFromBool(structured) }, buf[0..n]);
++        // flags: 1 structured, 2 logprob rows (every rank gathers the verify's rows)
++        const vf: u32 = @as(u32, @intFromBool(structured)) | @as(u32, @intFromBool(x.e.window_k != null)) << 1;
++        try x.send(.{ .kind = @backingInt(Kind.shared), .depth = @intCast(parts.len), .flags = vf }, buf[0..n]);
+         try x.e.verifyShared(parts, structured);
+     }
+ 
+@@ -358,6 +362,12 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+                 @memset(ids, 0);
+                 @memcpy(ids[h.depth..][0..step.ids.len], step.ids);
+                 if (h.seed != 0) try e.restoreState(h.seed);
++                e.prompt_logprobs = if (h.flags & 1 != 0) .{} else null;
++                e.first_k = if (h.flags & 2 != 0) 0 else null;
++                defer {
++                    e.prompt_logprobs = null;
++                    e.first_k = null;
++                }
+                 _ = try e.prefillChunk(ids, h.depth, step.ids.len);
+             },
+             .shared => {
+@@ -374,7 +384,9 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+                     at += n;
+                     row += n;
+                 }
+-                try e.verifyShared(parts[0..k], h.flags != 0);
++                e.window_k = if (h.flags & 2 != 0) 0 else null;
++                defer e.window_k = null;
++                try e.verifyShared(parts[0..k], h.flags & 1 != 0);
+             },
+             .redraw => _ = try e.redrawFirst(h.a, 0, 0),
+             .images => {
+diff --git a/zig/src/families/inkling2/sampler.zig b/zig/src/families/inkling2/sampler.zig
+index c3f7468..471d612 100644
+--- a/zig/src/families/inkling2/sampler.zig
++++ b/zig/src/families/inkling2/sampler.zig
+@@ -46,6 +46,7 @@ pub const Sampler = struct {
+     tf_draw_rows: cuda.Function,
+     tf_draw_shard_race: cuda.Function,
+     tf_grammar_mask: cuda.Function,
++    tf_logprob_rows: cuda.Function, // whole bf16 rows -> logprob words (lanes.logprob), as GLM's Sampler.logprobRows
+     shard_sample: bool = true,
+     vocab: usize, // a whole row's columns: every rank's padded span
+     rows: usize,
+@@ -63,6 +64,7 @@ pub const Sampler = struct {
+         const f_rows = try m.function("tf_draw_rows");
+         const f_shard = try m.function("tf_draw_shard_race");
+         const f_mask = try m.function("tf_grammar_mask");
++        const f_lp = try m.function("tf_logprob_rows"); // prompt_logprobs rows (core's sample module, as GLM's)
+         const shard_sample = try @import("sys").environment.read(bool, "TF_INKLING2_SHARD_SAMPLE", true);
+         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+         errdefer full.free();
+@@ -75,7 +77,7 @@ pub const Sampler = struct {
+         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
+         errdefer tok.free();
+         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
+-        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .tf_draw_shard_race = f_shard, .tf_grammar_mask = f_mask, .shard_sample = shard_sample, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
++        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .tf_draw_shard_race = f_shard, .tf_grammar_mask = f_mask, .tf_logprob_rows = f_lp, .shard_sample = shard_sample, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
+@@ -192,6 +194,19 @@ pub const Sampler = struct {
+     }
+ 
+     /// Gather every rank's columns of `rows` rows into `full` across all ranks.
++    /// Rows of `full` (bf16 [rows][vocab], every rank's columns in place) to lanes.logprob words at `out`: the pick's
++    /// logprob and rank and the top `k` (GLM's Sampler.logprobRows, the same core kernel).
++    pub fn logprobRows(s: *const Sampler, stream: cuda.Stream, full: u64, rows: usize, picks: u64, k: u8, out: u64) !void {
++        var args: cuda.Args = .{};
++        args.add(full);
++        args.add(@as(u32, @intCast(s.vocab)));
++        args.add(picks);
++        args.add(@as(u32, k));
++        args.add(@as(u32, 1)); // the rank too: vLLM's prompt_logprobs give it
++        args.add(out);
++        try cuda.launch.launch(s.tf_logprob_rows, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
++    }
++
+     pub fn gatherFull(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, rank: usize, rows: usize) !void {
+         std.debug.assert(rows <= s.rows);
+         switch (exchange) {
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 7605535..1595400 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -22,6 +22,7 @@ pub const max_rows = engine.window_rows;
+ const Lane = struct {
+     slot: u32,
+     first: ?u64 = null,
++    first_row: ?lanes.LogprobRow = null, // with logprobs: the first token's row (Engine.firstRow, the prompt's end)
+     fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
+     pictures: bool = false, // an image prompt: never resumed from or kept in the prompt cache
+ };
+@@ -94,8 +95,47 @@ pub const Lanes = struct {
+         .prepare_features = prepareFeaturesFn,
+         .features = featuresFn,
+         .prefill_features = prefillFeaturesFn,
++        .first_row = firstRowFn,
++        .prompt_rows = true,
+     };
+ 
++    /// A stream's prompt_logprobs rows as rank 0 reads them back (Engine.PromptWant's reader), in prompt order.
++    const Sink = struct {
++        gpa: std.mem.Allocator,
++        s: *lanes.Stream,
++
++        fn read(ctx: *anyopaque, words: []const u32, picks: []const u32) anyerror!void {
++            const p: *Sink = @ptrCast(@alignCast(ctx));
++            const w = lanes.logprob.words;
++            for (picks, 0..) |tok, i| try p.s.prompt_rows.append(p.gpa, lanes.LogprobRow.fromWords(words[i * w ..][0..w], tok, p.s.prompt_logprobs.?));
++        }
++    };
++
++    /// One chunk of `s`'s prompt pass with its logprob requests set on the engine (and, through follow's chunk flags,
++    /// on the other ranks) for the chunk: prompt_logprobs rows land in s.prompt_rows (the lanes start such a stream
++    /// at 0: opening resumes nothing); with logprobs the first token's row lands in the lane.
++    fn chunkFor(self: *Lanes, s: *lanes.Stream, at: usize, rows: usize, resume_id: ?u64) !?u32 {
++        const e = self.x.e;
++        var sink: Sink = .{ .gpa = e.gpa, .s = s };
++        if (s.prompt_logprobs != null and at == 0) try s.prompt_rows.ensureTotalCapacity(e.gpa, s.prompt_len -| 1);
++        e.prompt_logprobs = if (s.prompt_logprobs) |k| .{ .k = k, .reader = .{ .ctx = &sink, .call = Sink.read } } else null;
++        e.first_k = s.logprobs;
++        defer {
++            e.prompt_logprobs = null;
++            e.first_k = null;
++        }
++        const done = try self.x.chunk(s.prompt(), at, rows, resume_id, .{ .ptr = s, .check = cancelled });
++        if (done) |t| if (s.logprobs) |k| {
++            self.lanes.getPtr(s).?.first_row = lanes.LogprobRow.fromWords(&e.first_words, t, k);
++        };
++        return done;
++    }
++
++    fn firstRowFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!lanes.LogprobRow {
++        const l = of(ptr).lanes.getPtr(s) orelse return error.UnknownStream;
++        return l.first_row orelse error.NoFirstRow;
++    }
++
+     /// Round facts: windows of up to max_rows rows (a drafter's, through lanes' Drafted), no head of its own,
+     /// several streams' windows in one shared forward.
+     pub fn facts(self: *const Lanes) lanes.Model {
+@@ -247,7 +287,7 @@ pub const Lanes = struct {
+         while (true) : (at += rows) {
+             if (resume_id == null) mark(s, at);
+             rows = self.passRows(s, at);
+-            const done = try self.x.chunk(s.prompt(), at, rows, resume_id, .{ .ptr = s, .check = cancelled });
++            const done = try self.chunkFor(s, at, rows, resume_id);
+             s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+             if (sink) |k| {
+                 const end = @min(s.prompt().len, at + rows);
+@@ -272,7 +312,7 @@ pub const Lanes = struct {
+         errdefer l.fill = null;
+         if (from == null) mark(s, at);
+         const rows = self.passRows(s, at);
+-        const done = try self.x.chunk(s.prompt(), at, rows, if (from) |r| r.id else null, .{ .ptr = s, .check = cancelled });
++        const done = try self.chunkFor(s, at, rows, if (from) |r| r.id else null);
+         s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+         if (done) |first| {
+             l.first = self.take(first);
+@@ -350,6 +390,12 @@ pub const Lanes = struct {
+             parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows], .bits = placed.dev, .mask_words = placed.words };
+             row_off += rows;
+         }
++        var want_k: ?u8 = null; // the most alternatives a window's stream asks for (rows are cut to each stream's)
++        for (windows) |w| if (w.stream.logprobs) |k| {
++            want_k = @max(want_k orelse 0, k);
++        };
++        self.x.e.window_k = want_k;
++        defer self.x.e.window_k = null;
+         const t0: ?u64 = if (trace()) clockNs() else null;
+         try self.x.verifyShared(parts[0..windows.len], structured);
+         if (t0) |t| {
+@@ -359,7 +405,15 @@ pub const Lanes = struct {
+             std.log.info("verify rows={d} streams={d} ms={d:.3}", .{ total, windows.len, @as(f64, @floatFromInt(ns)) / 1e6 });
+         }
+         if (windows.len > 1) self.shared += 1;
+-        for (out[0..windows.len], parts[0..windows.len]) |*o, p| {
++        var wr: usize = 0;
++        for (out[0..windows.len], parts[0..windows.len], windows) |*o, p, w| {
++            if (want_k != null) if (w.stream.logprobs) |k| {
++                const W = lanes.logprob.words;
++                for (0..p.ids.len) |r| if (r < o.rows.len) {
++                    o.rows[r] = lanes.LogprobRow.fromWords(self.x.e.window_words[(wr + r) * W ..][0..W], p.out[r], k);
++                };
++            };
++            wr += p.ids.len;
+             @memcpy(o.sampled[0..p.ids.len], p.out);
+             // the drafts this forward verified: the round reads a held window's drafts back from here (win.tokens)
+             const d = p.ids.len - 1;

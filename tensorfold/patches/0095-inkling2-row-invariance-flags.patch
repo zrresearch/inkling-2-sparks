@@ -1,0 +1,99 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 0ac7d89..6d65543 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -204,7 +204,9 @@ pub const Engine = struct {
+             for (e.w.layers) |l| for ([_]weights.Linear{ l.attn.q, l.attn.k, l.attn.v, l.attn.r, l.attn.gate, l.attn.o }) |x| try e.m.dense.reserve(stream, x.exl3);
+             try e.m.dense.reserve(stream, e.w.head.exl3); // scratch grown now, so nothing allocates inside a graph capture
+             // without cuBLASLt, prompt rows keep the decode kernels
+-            e.m.prompt = @import("prompt_dense.zig").Prompt.of(gpa, d, e.m.ops.prompt_tail, e.pass_rows, e.w.layers) catch |err| blk: {
++            // TF_INKLING2_PROMPT_DENSE=0: prompt rows keep the decode kernels too (128-row blocks: a row's bits whatever
++            // its call's rows), not the cuBLASLt GEMM over a bf16 expansion from min_rows rows (planned per row count)
++            e.m.prompt = if (!try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_DENSE", true)) null else @import("prompt_dense.zig").Prompt.of(gpa, d, e.m.ops.prompt_tail, e.pass_rows, e.w.layers) catch |err| blk: {
+                 std.log.warn("inkling2: prompt projections on the decode kernels ({s})", .{@errorName(err)});
+                 break :blk null;
+             };
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 23ab2a4..229d490 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -133,6 +133,9 @@ pub const Kernels = struct {
+     mxfp8: ?Mxfp8 = null,
+     /// TF_INKLING2_PDL (Modules.load sets it): tf_exl3_grouped_dec_1 launches dependent (it opens with tf_pdl::enter()).
+     pdl: bool = false,
++    /// TF_INKLING2_EXPERTS_WIDE (default 1): mul1 calls of wide_from rows or more take 32-member items on core's wide
++    /// kernel; 0 keeps 16-member items at every row count (a row's expert sums on one kernel whatever its call's rows).
++    wide_mul1: bool = true,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         var main = try ex.Experts.load(d);
+@@ -156,7 +159,7 @@ pub const Kernels = struct {
+                 .dn_fuse_k8 = try mm.function("tf_exl3_prompt_down_mxfp8_k8_fuse"),
+             };
+         } else null;
+-        return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8 };
++        return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8, .wide_mul1 = try @import("sys").environment.read(bool, "TF_INKLING2_EXPERTS_WIDE", true) };
+     }
+ 
+     pub fn unload(k: *Kernels) void {
+@@ -330,7 +333,7 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps,
+     const p = planAt(l, sc);
+     if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16);
+     if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
+-    var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
++    var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1 and e.wide_mul1) 32 else 16 };
+     if (e.fast) |f| it.combine = f.combine_nd;
+     // below the prompt kernels' rows only: at 1,024 rows and up full 16-member items read twice the activations a
+     // weight tile on 64 columns, and core's 128-column kernel is ahead
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 9ab5682..5d9780a 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -157,6 +157,7 @@ pub const Kernels = struct {
+     attn_db4r: cuda.Function, // tf_ink2_attn_db4 with the rel biases made in the tile (TF_INKLING2_REL_FUSED)
+     attn_sl_prompt4: cuda.Function, // TF_INKLING2_FA2_SLIDING: single-pass FA2 sliding prompt kernel for int4 KV
+     fa2_sliding: bool = false,
++    fold_all: bool = false, // TF_INKLING2_ATTN_FOLD_ALL: global attention folds its chunks in order for every call
+     rel_fused: bool = false, // TF_INKLING2_REL_FUSED: sliding prompt calls on int4 caches skip tf_ink2_rel_table
+     db: Db = .auto,
+     sms: u32 = 48, // the device's multiprocessors (bf16's prefetching blocks take one each)
+@@ -197,6 +198,7 @@ pub const Kernels = struct {
+             .attn_db4r = try mod.function("tf_ink2_attn_db4r"),
+             .attn_sl_prompt4 = try mod.function("tf_ink2_attn_sl_prompt4"),
+             .fa2_sliding = try env.read(bool, "TF_INKLING2_FA2_SLIDING", true),
++            .fold_all = try env.read(bool, "TF_INKLING2_ATTN_FOLD_ALL", false),
+             .rel_fused = try env.read(bool, "TF_INKLING2_REL_FUSED", true),
+             .db = if (db) |on| (if (on) Db.on else Db.off) else .auto,
+             .mod = mod,
+@@ -421,7 +423,7 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             }
+             try attnGo(k, s, kv, false, grid, &a);
+         }
+-    } else if (split(r, stride, slots)) {
++    } else if (!k.fold_all and split(r, stride, slots)) {
+         // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride
+         per = subs;
+         slots_rh = stride * subs;
+@@ -434,7 +436,7 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             a.add(int(kv.max_pages));
+         }
+         try attnGo(k, s, kv, true, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, &a);
+-    } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
++    } else if (!k.fold_all and r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
+         var p: cuda.Args = .{};
+         for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 2ff8484..02f82f0 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -221,6 +221,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_R_WHOLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: an EXL3 wr_du whose rank columns are off the 128-column cut, as at TP=4, is held whole and the rank's columns copied out of its output, the same bits as one rank; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_ATTN_FOLD_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: global attention folds its key chunks in order for every call, decode and prompt alike; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 1)" },

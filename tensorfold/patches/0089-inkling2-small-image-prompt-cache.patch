@@ -1,0 +1,66 @@
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 589a5f2..7605535 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -10,6 +10,7 @@ const follow = @import("follow.zig");
+ const fw = @import("forward.zig");
+ const image = @import("image.zig");
+ const pictures = @import("pictures.zig");
++const vision = @import("vision.zig");
+ 
+ const be = lanes.backend;
+ 
+@@ -182,15 +183,28 @@ pub const Lanes = struct {
+         try self.x.bind(l.slot);
+         try self.x.begin(s.sampling);
+         s.cached = 0;
++        const from = if (s.prompt_logprobs != null) null else self.resumeFrom(s, ids.len, l.slot);
+         if (l.pictures) {
+-            // every picture shares the placeholder id, so a kept state cannot tell two pictures apart
++            // core's cache_images.zig already keys kept states by every image's exact (at, tokens, gh, gw, hash),
++            // so image-bearing conversations can resume and keep safely; only encode images past the resumed prefix.
+             var pics: [64]image.Prepared = undefined;
+             const spans = try pictures.fromRequest(self.x.e.gpa, ids, s.images, &pics);
+             defer self.x.e.gpa.free(spans);
+-            try self.x.images(pics[0..s.images.len], spans);
+-            return null;
++            const resume_at: usize = if (from) |r| r.at else 0;
++            var need_pics: [64]image.Prepared = undefined;
++            var need_spans: [64]vision.Span = undefined;
++            var need_n: usize = 0;
++            var row: u32 = 0;
++            for (pics[0..s.images.len], spans) |p, sp| {
++                if (@as(usize, sp.at) + sp.n <= resume_at) continue;
++                need_pics[need_n] = p;
++                need_spans[need_n] = .{ .at = sp.at, .n = sp.n, .row = row };
++                row += sp.n;
++                need_n += 1;
++            }
++            if (need_n > 0) try self.x.images(need_pics[0..need_n], need_spans[0..need_n]);
+         }
+-        return if (s.prompt_logprobs != null) null else self.resumeFrom(s, ids.len, l.slot);
++        return from;
+     }
+ 
+     /// The stream's kept state, where its pass starts (null: none, off the grid, another slot's, or overwritten).
+@@ -229,10 +243,9 @@ pub const Lanes = struct {
+         const from = try self.opening(s);
+         var at: usize = if (from) |r| r.at else 0;
+         var resume_id: ?u64 = if (from) |r| r.id else null;
+-        const keeps = !self.lanes.getPtr(s).?.pictures;
+         var rows: usize = engine.prompt_rows;
+         while (true) : (at += rows) {
+-            if (resume_id == null and keeps) mark(s, at);
++            if (resume_id == null) mark(s, at);
+             rows = self.passRows(s, at);
+             const done = try self.x.chunk(s.prompt(), at, rows, resume_id, .{ .ptr = s, .check = cancelled });
+             s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+@@ -257,7 +270,7 @@ pub const Lanes = struct {
+         if (going != null) try self.x.bind(l.slot);
+         const at = going orelse if (from) |r| r.at else 0;
+         errdefer l.fill = null;
+-        if (from == null and !l.pictures) mark(s, at);
++        if (from == null) mark(s, at);
+         const rows = self.passRows(s, at);
+         const done = try self.x.chunk(s.prompt(), at, rows, if (from) |r| r.id else null, .{ .ptr = s, .check = cancelled });
+         s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);

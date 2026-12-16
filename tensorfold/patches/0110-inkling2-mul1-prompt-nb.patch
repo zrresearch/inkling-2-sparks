@@ -1,0 +1,154 @@
+From 4cc34a4eeb0dc9174fabc1c9c64ff9cd1aaecd6b Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:55:20 -0700
+Subject: [PATCH] 0110 inkling2: nb forms of the mul1 tiled kernels
+ (TF_INKLING2_PROMPT_NB, default 1)
+
+R1-B: tiled mul1 kernels at every row count keep the bits (passes PASS) and give the cut 3.0x prefill but cost decode
+5.3% x1 / 4.2% x2. The nb forms (Mia's per-block specialisation: an item's 16-member block count fixed at compile
+time, the same tiles, MMA chain and epilogue) now exist on the mul1 codebook too (gate/up and down at k2 4/6/8) and
+the mul1 path takes them when TF_INKLING2_PROMPT_NB is on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/kernels/cuda/exl3_experts.cu      | 91 +++++++++++++++++++++++++++
+ zig/src/families/inkling2/experts.zig |  9 ++-
+ 2 files changed, 97 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index ec43c09..cfe006b 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -964,3 +964,94 @@ TF_EXL3_PROMPT_MUL1(4)
+ TF_EXL3_PROMPT_MUL1(6)
+ TF_EXL3_PROMPT_MUL1(8)
+ #undef TF_EXL3_PROMPT_MUL1
++
++// TF_INKLING2_EXL3_PROMPT_MUL1 with TF_INKLING2_PROMPT_NB: the nb forms above (an item's 16-member block count fixed at
++// compile time, the same bits) on the mul1 codebook, for small items such as decode rows'.
++namespace tf_exl3_prompt_mul1 {
++template <int K2>
++__device__ __forceinline__ void prompt_gu_capped_nb(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {
++    const int item = blockIdx.y;
++    if (item >= counts[0]) return;
++    if (items[3 * item] == skip) return;
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int nb = (items[3 * item + 2] + 15) >> 4;
++    if (xdiv > 1) {
++        switch (nb) {
++#define TF_NB_CASE(B_) case B_: tgateup<TPM, K2, true, B_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap); break;
++            TF_NB_CASE(1)
++            TF_NB_CASE(2)
++            TF_NB_CASE(3)
++            default: TF_NB_CASE(4)
++#undef TF_NB_CASE
++        }
++    } else {
++        tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
++    }
++}
++
++template <int K2>
++__device__ __forceinline__ void prompt_down_nb(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        float* __restrict__ y, int K, int D, int skip) {
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int cb = blockIdx.x, item = blockIdx.y;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    if (e == skip) return;
++    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
++    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[TMT][TNB][4];
++    switch ((cnt + 15) >> 4) {
++        case 1: tmain<1, TPM, K2, 1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++        case 2: tmain<1, TPM, K2, 2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++        case 3: tmain<1, TPM, K2, 3>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++        default: tmain<1, TPM, K2, 4>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++    }
++    float* Ed = reinterpret_cast<float*>(smem_raw);
++    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++        if (hf) __syncthreads();
++        tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++            const int p = rows_sh[hf * TPH + i];
++#pragma unroll
++            for (int blk = 0; blk < 2; ++blk) {
++                const int n = cb * 256 + blk * 128 + 4 * lane;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
++                fwht128(v, lane);
++                float* o = y + (size_t)p * D + n;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
++            }
++        }
++    }
++}
++}  // namespace tf_exl3_prompt_mul1
++
++#define TF_EXL3_PROMPT_MUL1_NB(K2_)                                                                                                \
++    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_capped_nb_k##K2_##_mul1(const half* __restrict__ Xg,    \
++            const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,                         \
++            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
++            const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, \
++            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {                           \
++        tf_exl3_prompt_mul1::prompt_gu_capped_nb<K2_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, \
++                                                      limit, act_mode, skip, gate_cap, up_cap);                                    \
++    }                                                                                                                              \
++    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_nb_k##K2_##_mul1(const half* __restrict__ Xd,         \
++            const uint64_t* __restrict__ Td, const int* __restrict__ items, const int* __restrict__ counts,                        \
++            const int* __restrict__ members, const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip) {      \
++        tf_exl3_prompt_mul1::prompt_down_nb<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);                            \
++    }
++TF_EXL3_PROMPT_MUL1_NB(4)
++TF_EXL3_PROMPT_MUL1_NB(6)
++TF_EXL3_PROMPT_MUL1_NB(8)
++#undef TF_EXL3_PROMPT_MUL1_NB
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 3cfc020..d0a1afd 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -62,6 +62,9 @@ const Fast = struct {
+             .mul1 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1", false) or try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", false)) .{
+                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4_mul1"), try m.function("tf_exl3_prompt_gu_capped_k6_mul1"), try m.function("tf_exl3_prompt_gu_capped_k8_mul1") },
+                 .dn = .{ try m.function("tf_exl3_prompt_down_k4_mul1"), try m.function("tf_exl3_prompt_down_k6_mul1"), try m.function("tf_exl3_prompt_down_k8_mul1") },
++                // TF_INKLING2_PROMPT_NB (default 1): the nb forms, an item's block count fixed at compile time (the same bits)
++                .nb_gu = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4_mul1"), try m.function("tf_exl3_prompt_gu_capped_nb_k6_mul1"), try m.function("tf_exl3_prompt_gu_capped_nb_k8_mul1") } else null,
++                .nb_dn = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{ try m.function("tf_exl3_prompt_down_nb_k4_mul1"), try m.function("tf_exl3_prompt_down_nb_k6_mul1"), try m.function("tf_exl3_prompt_down_nb_k8_mul1") } else null,
+             } else null,
+             .nb = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{
+                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4"), try m.function("tf_exl3_prompt_gu_capped_nb_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+@@ -73,7 +76,7 @@ const Fast = struct {
+ };
+ 
+ /// The 64-member prompt kernels on the mul1 codebook at k2 4, 6, 8 (no 128-member, nb, fused-down or MXFP8 forms).
+-const Mul1 = struct { gu: [3]cuda.Function, dn: [3]cuda.Function };
++const Mul1 = struct { gu: [3]cuda.Function, dn: [3]cuda.Function, nb_gu: ?[3]cuda.Function = null, nb_dn: ?[3]cuda.Function = null };
+ 
+ /// The 128-member prompt kernels at k2 4, 6, 8 and their dynamic shared bytes (the image's tf_exl3_prompt128_smem),
+ /// opted in at load.
+@@ -413,8 +416,8 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     const shared = f.rot_rows != null and l.shared_gu_in and wide == null;
+     const kg = promptWidth(l.uniform_k2_gu).?;
+     const kd = promptWidth(l.uniform_k2_d).?;
+-    const gu_f = if (on_mul1) f.mul1.?.gu[kg] else if (wide) |w| w.gu[kg] else if (f.nb) |nb| nb.gu[kg] else f.gu[kg];
+-    const dn_f = if (on_mul1) f.mul1.?.dn[kd] else if (wide) |w| w.dn[kd] else if (f.nb) |nb| nb.dn[kd] else f.dn[kd];
++    const gu_f = if (on_mul1) (if (f.mul1.?.nb_gu) |g| g[kg] else f.mul1.?.gu[kg]) else if (wide) |w| w.gu[kg] else if (f.nb) |nb| nb.gu[kg] else f.gu[kg];
++    const dn_f = if (on_mul1) (if (f.mul1.?.nb_dn) |g| g[kd] else f.mul1.?.dn[kd]) else if (wide) |w| w.dn[kd] else if (f.nb) |nb| nb.dn[kd] else f.dn[kd];
+     const threads: u32 = if (wide != null) 512 else 256;
+     const can_dn_fuse = f.dn_fuse != null and combine and wide == null and slots == 8 and l.dims % 256 == 0 and !on_mul1;
+     const use_mx_gu = e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1) and !on_mul1;
+-- 
+2.53.0
+

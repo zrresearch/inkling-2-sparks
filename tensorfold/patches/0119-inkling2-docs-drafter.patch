@@ -1,0 +1,32 @@
+From 9a3650cd7c8fb745b9aa3e1309274d82080fc6d5 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:38:19 -0700
+Subject: [PATCH] 0119 docs: the CUDA recipe names --drafter (DSpark on CUDA)
+ and --kv-cache (Codex on 0118)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ docs/recipes/inkling-2-small-cuda.md | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/docs/recipes/inkling-2-small-cuda.md b/docs/recipes/inkling-2-small-cuda.md
+index d79def8..26adbcb 100644
+--- a/docs/recipes/inkling-2-small-cuda.md
++++ b/docs/recipes/inkling-2-small-cuda.md
+@@ -48,8 +48,10 @@ TF_INKLING2_RANK=$RANK TF_INKLING2_WORLD=2 NCCL_COMM_ID=<head address>:<port> TF
+   tensorfold-native serve /model --name Inkling-2-Small --context 1048576 --parallel 1 --vision --no-drafts
+ ```
+ 
+-`--context 131072 --parallel 4` gives four streams of 128K. The KV cache is bf16. The bundled DSpark drafter
+-(`mtp.safetensors`) is not read yet, so every stream decodes one token a step.
++`--context 131072 --parallel 4` gives four streams of 128K. The KV cache is bf16 unless `--kv-cache fp8` or `int4`.
++`--drafter /model` reads the bundled DSpark drafter (`mtp.safetensors`, 7 drafts a block, on rank 0 or split over two
++ranks with TF_INKLING2_DSPARK_TP2=1); with `--no-drafts` or no `--drafter` every stream decodes one token a step. Greedy
++replies, logprob rows (first token, verify windows) and prompt_logprobs are the same with drafts on or off.
+ 
+ The family refuses any other setup by name: one rank (but TF_INKLING2_ONE_RANK=1, for checks on a truncated pack), a
+ rank count other than 2 or 4, a GPU other than GB10, another codebook or exllamav3 version,
+-- 
+2.53.0
+

@@ -1,0 +1,104 @@
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 978be46..e52211b 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -344,7 +344,7 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
+ // from the rows' bf16 rel vectors and a 16 x kRelSpan bf16 slice of rel_logits_proj (widened as tf_ink2_rel_table
+ // widens them), so each score adds the same bf16 bias. 47.7 KB of static shared memory with the K/V tile.
+ constexpr int kRelSpan = 80;  // distances one tile's keys and rows reach: 64 keys + 63 / group rows (group 6: 75)
+-template <bool FOLD, bool KV8, bool KV4 = false, bool DB = false, bool REL = false>
++template <bool FOLD, bool KV8, bool KV4 = false, bool DB = false, bool REL = false, bool LIVE = false>
+ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                                          const uint16_t* vc, const uint16_t* tab,
+                                          const Seg* segs, const int2* tiles,
+@@ -412,7 +412,10 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+         m[0] = m[1] = -INFINITY;
+         l[0] = l[1] = 0.0f;
+         const int k_lo = max(s_lo, tile_lo), k_hi = min(s_hi, tile_hi);
+-        auto compute = [&](const int kt, const uint16_t* ks, const uint16_t* vs) {
++        // FULL (LIVE kernels): every one of the tile's 64 pairs sees all 64 keys (in its window, at or before its own
++        // position, inside the step, so within kExtent), so the per-score mask is true and is not evaluated.
++        auto compute = [&](auto full, const int kt, const uint16_t* ks, const uint16_t* vs) {
++            constexpr bool FULL = decltype(full)::value;
+             float sc[8][4];
+             for (int j = 0; j < 8; ++j) {
+                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+@@ -428,13 +431,13 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                 for (int e = 0; e < 4; ++e) {
+                     const int i = e >> 1;
+                     const int kp = kt + 8 * j + 2 * t + (e & 1);
+-                    const bool live = ok[i] && kp >= lo[i] && kp <= pos[i] && kp >= s_lo && kp <= s_hi;
++                    const bool live = FULL || (ok[i] && kp >= lo[i] && kp <= pos[i] && kp >= s_lo && kp <= s_hi);
+                     const int d = pos[i] - kp;
+                     float bias;
+                     if constexpr (REL) {
+-                        bias = live && d < kExtent ? bf(bs[warp * 16 + g + i * 8][kp - kt]) : 0.0f;
++                        bias = live && (FULL || d < kExtent) ? bf(bs[warp * 16 + g + i * 8][kp - kt]) : 0.0f;
+                     } else {
+-                        bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
++                        bias = live && (FULL || d < kExtent) ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
+                     }
+                     sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
+                     mx[i] = fmaxf(mx[i], sc[j][e]);
+@@ -503,7 +506,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                 else tf_common::cp_commit();
+                 tf_common::cp_wait<1>();
+                 __syncthreads();
+-                if (busy) compute(kt0 + it * kKeys, ks + (it & 1) * kKeys * kPad, vs + (it & 1) * kKeys * kPad);
++                if (busy) compute(std::false_type{}, kt0 + it * kKeys, ks + (it & 1) * kKeys * kPad, vs + (it & 1) * kKeys * kPad);
+                 __syncthreads();  // every warp is past this stage before tile it + 2 refills it
+             }
+         } else if constexpr (DB) {
+@@ -598,7 +601,15 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                     __syncthreads();
+                 }
+                 if (kt + kKeys <= k_hi) fetch(kt + kKeys);
+-                if (busy) compute(kt, ks, vs);
++                if (busy) {
++                    // LIVE: all 64 pairs present, the tile inside the step and every pair's window ([tile_hi -
++                    // window + 1, pos_min]), and window <= kExtent: no score is masked or out of the bias extent
++                    if (LIVE && window > 0 && window <= kExtent && m0 + 63 < total && kt >= s_lo &&
++                        kt + kKeys - 1 <= s_hi && kt >= tile_hi - window + 1 && kt + kKeys - 1 <= pos_min)
++                        compute(std::true_type{}, kt, ks, vs);
++                    else
++                        compute(std::false_type{}, kt, ks, vs);
++                }
+             }
+         } else {
+             for (int kt = kt0; kt <= k_hi; kt += kKeys) {
+@@ -627,7 +638,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                     *reinterpret_cast<uint4*>(vs + key * kPad + col) = vv;
+                 }
+                 __syncthreads();
+-                if (busy) compute(kt, ks, vs);
++                if (busy) compute(std::false_type{}, kt, ks, vs);
+             }
+         }
+         for (int i = 0; i < 2; ++i) {
+@@ -773,6 +784,26 @@ extern "C" __global__ void __launch_bounds__(128)
+                                              proj, rs, ps, bs);
+ }
+ 
++// TF_INKLING2_ATTN_LIVE: tf_ink2_attn_db4r with a path for fully live key tiles (every pair sees every key: no
++// per-score window, position, step or extent tests). The same scores, partials and bits.
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_db4r_l(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                        const uint16_t* tab, const Seg* segs, const int2* tiles,
++                        float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                        int window, int chunk, int c0, int chunks, float scale, int split,
++                        const __half* ksc, const __half* vsc, const uint16_t* rel, const uint16_t* proj) {
++    using namespace ink2;
++    tf_pdl::enter();
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++    __shared__ uint16_t rs[kKeys][kRel + 2];
++    __shared__ uint16_t ps[kRel][kRelSpan];
++    __shared__ uint16_t bs[kKeys][kKeys + 2];
++    attnTile<false, false, true, true, true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring,
++                                                   window, chunk, c0, chunks, scale, split, ks, vs, nullptr, nullptr,
++                                                   ksc, vsc, rel, proj, rs, ps, bs);
++}
++
+ // Global layers a chunk a block, its sub-chunks folded in order (prompt calls: no partial a sub-chunk).
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_ink2_attn_fold(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,

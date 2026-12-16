@@ -1,0 +1,416 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index ddc2f73..3965828 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -35,8 +35,8 @@ fn promptParts(c: *const cfg.Config, capacity: usize) usize {
+ /// Rank 0's own word on its request (cancelled or not); the other ranks have none and hear rank 0's.
+ pub const Cancel = struct { ptr: ?*anyopaque, check: *const fn (?*anyopaque) bool };
+ 
+-/// One stream's window in a shared forward: its slot, its ids (the pending token), its draws.
+-pub const Part = struct { slot: u32, ids: []const u32, out: []u32 };
++/// One stream's window in a shared forward: its slot, its ids (the pending token), its draws, optional grammar mask.
++pub const Part = struct { slot: u32, ids: []const u32, out: []u32, bits: u64 = 0, mask_words: usize = 0 };
+ 
+ /// A slot's request state: its sampling (null: greedy).
+ const Seq = struct { sampling: ?sampler.Sampling = null };
+@@ -100,6 +100,7 @@ pub const Engine = struct {
+     taps_p: ?cuda.DeviceBuffer = null,
+     taps_d: ?cuda.DeviceBuffer = null,
+     held: ?cuda.DeviceBuffer = null,
++    prompt_logits: ?cuda.DeviceBuffer = null, // per-slot last prompt row's fp32 logits [slots][vocab_shard], for firstMasked
+     helds: []Held = &.{},
+     chunk_slot: u32 = 0,
+     chunk_at: u64 = 0,
+@@ -224,7 +225,7 @@ pub const Engine = struct {
+         e.smp.deinit();
+         e.gpa.free(e.picks_host);
+         e.picks.free();
+-        for ([_]?cuda.DeviceBuffer{ e.sites, e.backup, e.taps_p, e.taps_d, e.held }) |b| if (b) |x| {
++        for ([_]?cuda.DeviceBuffer{ e.sites, e.backup, e.taps_p, e.taps_d, e.held, e.prompt_logits }) |b| if (b) |x| {
+             var y = x;
+             y.free();
+         };
+@@ -281,6 +282,7 @@ pub const Engine = struct {
+         if (e.vision) |l| e.rows = try pictures.makeRows(e.gpa, e.d, l, slots, e.c.hidden);
+         e.seqs = try e.gpa.alloc(Seq, slots);
+         @memset(e.seqs, .{});
++        e.prompt_logits = try cuda.DeviceBuffer.alloc(e.d, slots * e.w.share.vocab.len() * 4);
+         try e.makeRollback(slots);
+     }
+ 
+@@ -451,13 +453,40 @@ pub const Engine = struct {
+             if (end == ids.len) try e.holdRows(e.slot, e.taps_p.?.ptr, end - 1 - start, end - 1, 1);
+         }
+         if (end < ids.len) return null;
++        if (e.prompt_logits) |pl| {
++            const bytes = e.w.share.vocab.len() * 4;
++            try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(pl.ptr + e.slot * bytes, e.bp.logits.ptr, bytes, e.stream.handle), "cuMemcpyDtoDAsync");
++        }
+         var t: [1]u32 = undefined;
+         try e.draw(&e.bp, 0, 1, ids.len, e.seqs[e.slot].sampling, &t); // the last row's logits sit at row 0
+         return t[0];
+     }
+ 
++    /// Redraw the bound slot's first token from its saved prompt logits under rank 0's grammar mask (`bits`).
++    pub fn redrawFirst(e: *Engine, first: u64, bits: u64, words: usize) !u32 {
++        const pl = e.prompt_logits orelse return error.Inkling2NoSlot;
++        const sh = e.w.share;
++        const n = sh.vocab.len();
++        const real = @min(n, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
++        const logits = pl.ptr + e.slot * n * 4;
++        try ops.tobf(&e.m.ops, e.stream, logits, 1, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
++        try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, 1);
++        if (sh.rank != 0) {
++            try e.stream.synchronize();
++            try e.gathered();
++            return 0;
++        }
++        if (bits != 0) try e.smp.maskAt(e.stream, 0, 1, bits, words);
++        const r_rule = if (e.seqs[e.slot].sampling) |s| sampler.rule(s) else sampler.greedyRule();
++        const meta = [1]i32{@intCast(first - 1)};
++        var t: [1]u32 = .{0};
++        try e.smp.drawFullRows(e.stream, 1, &.{r_rule}, &meta, &t);
++        try e.gathered();
++        return t[0];
++    }
++
+     /// Several streams' rows in one forward (each on its own slot), graphed.
+-    pub fn verifyShared(e: *Engine, parts: []const Part) !void {
++    pub fn verifyShared(e: *Engine, parts: []const Part, structured: bool) !void {
+         const st = &e.st.?;
+         if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
+         var items: [max_shared]fw.Item = undefined;
+@@ -478,7 +507,7 @@ pub const Engine = struct {
+             for (parts) |p| if (e.seqs[p.slot].sampling != null) break :blk false;
+             break :blk true;
+         };
+-        const fused_top1 = all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
++        const fused_top1 = !structured and all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
+         var f = e.forward(&e.bd, e.shape_d);
+         f.decode = true;
+         f.greedy_head = fused_top1;
+@@ -508,6 +537,10 @@ pub const Engine = struct {
+             r0 += p.ids.len;
+         }
+         fw.Forward.advance(st, items[0..parts.len]);
++        if (structured) {
++            try e.drawStructuredParts(&e.bd, parts, rows);
++            return;
++        }
+         if (fused_top1) {
+             try e.drawTop1Parts(&e.bd, parts, rows);
+             return;
+@@ -530,6 +563,42 @@ pub const Engine = struct {
+         }
+     }
+ 
++    /// Structured output verify: every rank gathers all `rows` into `smp.full`; rank 0 masks grammar rows and draws all.
++    fn drawStructuredParts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
++        const st = &e.st.?;
++        const sh = e.w.share;
++        const n = sh.vocab.len();
++        const real = @min(n, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
++        try ops.tobf(&e.m.ops, e.stream, b.logits.ptr, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
++        try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, rows);
++        if (sh.rank != 0) {
++            try e.stream.synchronize();
++            return e.gathered();
++        }
++        var rules: [shared_rows]sampler.Rule = undefined;
++        var metas: [shared_rows]i32 = undefined;
++        var out_all: [shared_rows]u32 = undefined;
++        var row: usize = 0;
++        for (parts) |p| {
++            if (p.bits != 0) try e.smp.maskAt(e.stream, row, p.ids.len, p.bits, p.mask_words);
++            const r_rule = if (e.seqs[p.slot].sampling) |sm| sampler.rule(sm) else sampler.greedyRule();
++            const first: u64 = st.pos[p.slot] - p.ids.len + 1;
++            for (0..p.ids.len) |k| {
++                rules[row + k] = r_rule;
++                metas[row + k] = @intCast(first + k - 1);
++            }
++            row += p.ids.len;
++        }
++        try e.smp.drawFullRows(e.stream, rows, rules[0..rows], metas[0..rows], out_all[0..rows]);
++        try e.gathered();
++        row = 0;
++        for (parts) |p| {
++            e.slot = p.slot;
++            @memcpy(p.out[0..p.ids.len], out_all[row..][0..p.ids.len]);
++            row += p.ids.len;
++        }
++    }
++
+     /// Draw all sampled parts in one tobf, one RoCE gather, one tf_draw_rows launch, one sync, and one download.
+     fn drawSampledParts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
+         const st = &e.st.?;
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index 41ac674..fe2de15 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -108,7 +108,7 @@ fn greedy(e: *ink.engine.Engine, a: std.mem.Allocator, ids: []const u32, n: usiz
+     for (toks) |*x| {
+         x.* = tok;
+         var o: [1]u32 = undefined;
+-        try e.verifyShared(&.{.{ .slot = 0, .ids = &.{tok}, .out = &o }});
++        try e.verifyShared(&.{.{ .slot = 0, .ids = &.{tok}, .out = &o }}, false);
+         tok = o[0];
+     }
+     return toks;
+@@ -142,7 +142,7 @@ fn graphCase(e: *ink.engine.Engine, a: std.mem.Allocator, texts: []const Text, k
+             var parts: [8]ink.engine.Part = undefined;
+             for (0..k) |i| parts[i] = .{ .slot = @intCast(arm * k + i), .ids = pend[i..][0..1], .out = &outs[arm][i] };
+             e.graphs.settings.on = arm == 1;
+-            try e.verifyShared(parts[0..k]);
++            try e.verifyShared(parts[0..k], false);
+             try e.stream.synchronize();
+             logits[arm] = try a.alloc(u8, k * nv * 4);
+             try e.bd.logits.download(0, logits[arm]);
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 25977f0..3daad7f 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -11,7 +11,7 @@ const pictures = @import("pictures.zig");
+ const dspark = @import("dspark.zig");
+ 
+ /// draft: a split DSpark drafter's step (TF_INKLING2_DSPARK_TP2; depth: its dspark.Op, a and ids its words).
+-pub const Kind = enum(u32) { begin = 1, chunk, shared, release, idle, end, save, drop, reserve, images, keep, draft };
++pub const Kind = enum(u32) { begin = 1, chunk, shared, release, idle, end, save, drop, reserve, images, keep, draft, redraw };
+ 
+ /// One step as it crosses: 64 bytes, then `n` u32 ids. NCCL waits as long as it takes, so a follower idles safely.
+ pub const Header = extern struct {
+@@ -246,8 +246,14 @@ pub const Leader = struct {
+         return x.e.prefillChunk(ids, start, rows);
+     }
+ 
++    /// Redraw the bound slot's first token under rank 0's grammar mask (`bits`).
++    pub fn redraw(x: *Leader, first: u64, bits: u64, words: usize) !u32 {
++        try x.send(.{ .kind = @backingInt(Kind.redraw), .a = first }, &.{});
++        return x.e.redrawFirst(first, bits, words);
++    }
++
+     /// Several streams' rows in one forward on every rank: parts' slots and rows, then ids.
+-    pub fn verifyShared(x: *Leader, parts: []const engine.Part) !void {
++    pub fn verifyShared(x: *Leader, parts: []const engine.Part, structured: bool) !void {
+         if (parts.len == 0 or parts.len > engine.max_shared) return error.WindowTooWide;
+         var buf: [2 * engine.max_shared + engine.shared_rows]u32 = undefined;
+         var n: usize = 2 * parts.len;
+@@ -259,8 +265,8 @@ pub const Leader = struct {
+             @memcpy(buf[n..][0..p.ids.len], p.ids);
+             n += p.ids.len;
+         }
+-        try x.send(.{ .kind = @backingInt(Kind.shared), .depth = @intCast(parts.len) }, buf[0..n]);
+-        try x.e.verifyShared(parts);
++        try x.send(.{ .kind = @backingInt(Kind.shared), .depth = @intCast(parts.len), .flags = @intFromBool(structured) }, buf[0..n]);
++        try x.e.verifyShared(parts, structured);
+     }
+ 
+     /// Cut windows of the last shared verify, on every rank: each (slot, rows kept) rolls back (Engine.keepRows).
+@@ -341,7 +347,7 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+         const step = try link.receive();
+         const h = step.h;
+         const kind: Kind = @fromBackingInt(@intCast(h.kind));
+-        if (kind == .begin or kind == .chunk or kind == .save or kind == .images) try e.bind(h.slot);
++        if (kind == .begin or kind == .chunk or kind == .save or kind == .images or kind == .redraw) try e.bind(h.slot);
+         switch (kind) {
+             .reserve => try e.reserve(@intCast(h.a)),
+             .begin => e.begin(if (h.flags & 1 != 0) .{ .seed = h.seed, .temperature = h.temperature, .top_p = h.top_p, .min_p = h.min_p, .top_k = h.top_k } else null),
+@@ -368,8 +374,9 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+                     at += n;
+                     row += n;
+                 }
+-                try e.verifyShared(parts[0..k]);
++                try e.verifyShared(parts[0..k], h.flags != 0);
+             },
++            .redraw => _ = try e.redrawFirst(h.a, 0, 0),
+             .images => {
+                 var spans: [64]vision.Span = undefined;
+                 try e.images(null, try pictures.fromWords(step.ids, &spans));
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index c9b3a02..589a5f2 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -3,6 +3,7 @@
+ //! conv states up and records every row's conv inputs, so `keep` rolls a cut window back on every rank; rank 0 taps
+ //! the rows DSpark reads (features).
+ const std = @import("std");
++const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const engine = @import("engine.zig");
+ const follow = @import("follow.zig");
+@@ -41,12 +42,37 @@ pub const Lanes = struct {
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+     shared: u64 = 0, // forwards that held several streams' windows
++    bits: ?cuda.HostBuffer = null, // host-mapped grammar masks [shared_rows][max_words], allocated on first structured request
++    bits_dev: u64 = 0,
+ 
+     pub fn deinit(self: *Lanes) void {
++        if (self.bits) |*b| b.free();
+         self.lanes.deinit(self.x.e.gpa);
+         self.x.deinit();
+     }
+ 
++    fn putBits(self: *Lanes, row: usize, rows: usize, masks: []const u32) !struct { dev: u64, words: usize } {
++        if (masks.len == 0) return .{ .dev = 0, .words = 0 };
++        if (rows == 0 or masks.len % rows != 0 or row + rows > engine.shared_rows) return error.InvalidGrammarMasks;
++        const words = masks.len / rows;
++        const min_words = (self.x.e.c.real_vocab + 31) / 32;
++        const max_words = (self.x.e.smp.vocab + 31) / 32;
++        if (words < min_words or words > max_words) return error.InvalidGrammarMasks;
++        if (self.bits == null) {
++            var buf = try cuda.HostBuffer.allocMapped(self.x.e.d, engine.shared_rows * max_words * 4);
++            errdefer buf.free();
++            self.bits_dev = try buf.device();
++            self.bits = buf;
++        }
++        const dst = self.bits.?.slice(u32);
++        for (0..rows) |r| {
++            const base = (row + r) * max_words;
++            @memcpy(dst[base..][0..words], masks[r * words ..][0..words]);
++            if (words < max_words) @memset(dst[base + words .. base + max_words], 0);
++        }
++        return .{ .dev = self.bits_dev + row * max_words * 4, .words = max_words };
++    }
++
+     pub fn backend(self: *Lanes) be.Backend {
+         return .{ .ptr = self, .vtable = &vt };
+     }
+@@ -56,6 +82,7 @@ pub const Lanes = struct {
+         .prefill_step = prefillStepFn,
+         .cancel_prefill = cancelPrefillFn,
+         .first = firstFn,
++        .first_masked = firstMaskedFn,
+         .queue = queueFn,
+         .read = readFn,
+         .verify = verifyFn,
+@@ -262,6 +289,16 @@ pub const Lanes = struct {
+         return l.first orelse error.NoFirstToken;
+     }
+ 
++    fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
++        const self = of(ptr);
++        if (position != s.prompt_len) return error.PositionMismatch;
++        const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
++        const placed = try self.putBits(0, 1, mask);
++        if (placed.dev == 0) return error.InvalidGrammarMasks;
++        try self.x.bind(l.slot);
++        return self.take(try self.x.redraw(position, placed.dev, placed.words));
++    }
++
+     fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
+         _ = ptr;
+         _ = s;
+@@ -283,21 +320,25 @@ pub const Lanes = struct {
+         var parts: [engine.max_shared]engine.Part = undefined;
+         var ids: [engine.max_shared][max_rows]u32 = undefined;
+         var sampled: [engine.max_shared][max_rows]u32 = undefined;
++        var structured = false;
++        var row_off: usize = 0;
+         for (windows, 0..) |w, k| {
+             if (w.parents != null) return error.TreesNotBuilt;
+-            if (w.masks.len > 0) return error.Inkling2NoGrammar;
+             const l = try self.bind(w.stream);
+             if (w.held > 0) return error.NoHeldDrafts; // drafts reach this target as host tokens (Drafted)
+             const rows = w.rows();
+             if (rows > max_rows) return error.WindowTooWide;
++            const placed = try self.putBits(row_off, rows, w.masks);
++            if (placed.dev != 0) structured = true;
+             const pos = self.x.e.pos();
+             for (w.positions, 0..) |p, r| if (p != pos + 1 + r) return error.PositionMismatch;
+             ids[k][0] = w.pending;
+             @memcpy(ids[k][1..rows], w.tokens);
+-            parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows] };
++            parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows], .bits = placed.dev, .mask_words = placed.words };
++            row_off += rows;
+         }
+         const t0: ?u64 = if (trace()) clockNs() else null;
+-        try self.x.verifyShared(parts[0..windows.len]);
++        try self.x.verifyShared(parts[0..windows.len], structured);
+         if (t0) |t| {
+             var total: usize = 0;
+             for (parts[0..windows.len]) |p| total += p.ids.len;
+diff --git a/zig/src/families/inkling2/sampler.zig b/zig/src/families/inkling2/sampler.zig
+index 17b8bd9..c3f7468 100644
+--- a/zig/src/families/inkling2/sampler.zig
++++ b/zig/src/families/inkling2/sampler.zig
+@@ -23,6 +23,11 @@ pub fn isUnfiltered(r: Rule) bool {
+     return r.top_k == 0 and (r.top_p <= 0.0 or r.top_p >= 1.0) and r.min_log <= -1.0e20;
+ }
+ 
++/// Deterministic greedy rule for tf_draw_rows on a masked whole-vocabulary row (top_k=1 argmax, lowest-id tie-break).
++pub fn greedyRule() Rule {
++    return .{ .inv_t = 1.0, .top_p = 1.0, .near = 0.0, .min_log = -std.math.inf(f32), .seed = 0, .top_k = 1 };
++}
++
+ const ShardWinner = extern struct {
+     score: f32,
+     key: u32,
+@@ -40,6 +45,7 @@ pub const Sampler = struct {
+     tf_draw: cuda.Function,
+     tf_draw_rows: cuda.Function,
+     tf_draw_shard_race: cuda.Function,
++    tf_grammar_mask: cuda.Function,
+     shard_sample: bool = true,
+     vocab: usize, // a whole row's columns: every rank's padded span
+     rows: usize,
+@@ -56,6 +62,7 @@ pub const Sampler = struct {
+         const f = try m.function("tf_draw");
+         const f_rows = try m.function("tf_draw_rows");
+         const f_shard = try m.function("tf_draw_shard_race");
++        const f_mask = try m.function("tf_grammar_mask");
+         const shard_sample = try @import("sys").environment.read(bool, "TF_INKLING2_SHARD_SAMPLE", true);
+         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+         errdefer full.free();
+@@ -68,7 +75,7 @@ pub const Sampler = struct {
+         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
+         errdefer tok.free();
+         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
+-        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .tf_draw_shard_race = f_shard, .shard_sample = shard_sample, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
++        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .tf_draw_shard_race = f_shard, .tf_grammar_mask = f_mask, .shard_sample = shard_sample, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
+@@ -184,6 +191,43 @@ pub const Sampler = struct {
+         }
+     }
+ 
++    /// Gather every rank's columns of `rows` rows into `full` across all ranks.
++    pub fn gatherFull(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, rank: usize, rows: usize) !void {
++        std.debug.assert(rows <= s.rows);
++        switch (exchange) {
++            .local => {},
++            .nccl => |x| if (!try s.gatherCols(stream, x, spans, rank, rows))
++                try x.lib.group(Spread{ .lib = x.lib, .comm = x.comm, .stream = stream, .full = s.full.ptr, .vocab = s.vocab, .spans = spans, .rows = rows }, Spread.post),
++        }
++    }
++
++    /// Structured output: mask `rows` whole rows in `full` starting at `row0` (`words` u32 per row at `bits`).
++    pub fn maskAt(s: *const Sampler, stream: cuda.Stream, row0: usize, rows: usize, bits: u64, words: usize) !void {
++        std.debug.assert(row0 + rows <= s.rows);
++        var args: cuda.Args = .{};
++        args.add(s.full.ptr + row0 * s.vocab * 2);
++        args.add(@as(u32, @intCast(s.vocab)));
++        args.add(bits);
++        args.add(@as(u32, @intCast(words)));
++        try cuda.launch.launch(s.tf_grammar_mask, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &args);
++    }
++
++    /// Draw `rows` already-gathered (and optionally masked) whole rows in `full` with per-row rules and metas.
++    pub fn drawFullRows(s: *Sampler, stream: cuda.Stream, rows: usize, rules: []const Rule, metas: []const i32, out: []u32) !void {
++        std.debug.assert(rows <= s.rows and rules.len >= rows and metas.len >= rows and out.len >= rows);
++        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..rows]), stream.handle);
++        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..rows]), stream.handle);
++        var args: cuda.Args = .{};
++        args.add(s.full.ptr);
++        args.add(@as(u32, @intCast(s.vocab)));
++        args.add(s.rule.ptr);
++        args.add(s.meta.ptr);
++        args.add(s.tok.ptr);
++        try cuda.launch.launch(s.tf_draw_rows, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
++        try stream.synchronize();
++        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++    }
++
+     /// Equal spans: this rank's columns of every row packed, one all-gather, every other rank's columns put in place
+     /// (one collective, not rows * world broadcasts). False when the spans differ or the pack cannot hold them.
+     fn gatherCols(s: *Sampler, stream: cuda.Stream, x: Exchange.Nccl, spans: []const Span, rank: usize, rows: usize) !bool {

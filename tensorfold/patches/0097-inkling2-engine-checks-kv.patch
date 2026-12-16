@@ -1,0 +1,25 @@
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index cf6d75b..158e6e3 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -3,7 +3,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const ink = @import("inkling2");
+ 
+-const usage = "usage: tf-inkling2-engine graphs|greedy|passes|nll <model dir> <ids.json> <out dir> [context] [new]\n" ++
++const usage = "usage: tf-inkling2-engine graphs|greedy|passes|nll <model dir> <ids.json> <out dir> [context] [new] [kv: bf16|fp8|int4]\n" ++
+     "  nll: each text one prompt (passes of [new] rows, default 2048), every row's logits: nll.json = [[logprob of the\n" ++
+     "       next prompt token, top-1 id], ...] over the texts in order (nll.py's format; ranks combine exactly in fp64)\n" ++
+     "  passes: each text prefilled in passes of 2048..1 rows, its last prompt rows fed as decode rows, and a negative\n" ++
+@@ -54,7 +54,10 @@ pub fn main(init: std.process.Init) !u8 {
+     var group: ?cuda.tp_group.Group = null;
+     defer if (group) |*g| g.close(); // after the engine (its graphs hold the comm's kernels), as the server closes
+     const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
+-    const e = try ink.engine.Engine.init(gpa, io, &driver, args[2], place.rank, place.world, .{ .capacity = ink.native_exl3.capacity(context), .sms = sms });
++    // [kv]: the KV cache the checks run on, bf16 (default), fp8 or int4 (the served builds' caches take other kernels)
++    const kv = if (args.len > 7) args[7] else "bf16";
++    if (!std.mem.eql(u8, kv, "bf16") and !std.mem.eql(u8, kv, "fp8") and !std.mem.eql(u8, kv, "int4")) return error.BadKvCache;
++    const e = try ink.engine.Engine.init(gpa, io, &driver, args[2], place.rank, place.world, .{ .capacity = ink.native_exl3.capacity(context), .sms = sms, .kv8 = std.mem.eql(u8, kv, "fp8"), .kv4 = std.mem.eql(u8, kv, "int4") });
+     defer e.deinit();
+     if (place.world > 1) {
+         group = try cuda.tp_group.Group.open(&driver, place.rank, place.world);

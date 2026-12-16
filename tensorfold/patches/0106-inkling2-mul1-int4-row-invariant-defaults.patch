@@ -1,0 +1,92 @@
+From c20c796c3e8456770d9ab3ef0e13e3d170792fad Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:46:43 -0700
+Subject: [PATCH] 0106 inkling2: int4 KV on mul1 defaults FA2_SLIDING=0 and
+ PROMPT4_FP8=0, so every mul1 default config is chunk-invariant
+
+With int4 KV on an EXL3 mul1 checkpoint, TF_INKLING2_FA2_SLIDING and TF_INKLING2_PROMPT4_FP8 default to 0 (set after
+the pack and KV are known; an explicit value wins). Measured 12-13 on a 6-layer cut: int4 with the pair alone FAILS the
+passes check (45 differing arms over 4 texts to 20,480 tokens), with these two as well PASSES (0 arms, negative control
+4/4); cost ~2% prefill (1527 -> 1501 tok/s at 8K, 1524 -> 1491 at 32K), decode unchanged. native.snap_cut_invariant
+(compile-time true) now holds for every mul1 default config; non-mul1 packs keep Mia's defaults and hold it only with
+PROMPT_DENSE=0 MIX_PRE=0 (and on int4 these two) set, as the registry, the recipe and native.zig now say.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ docs/recipes/inkling-2-small-cuda.md | 6 +++---
+ zig/src/families/inkling2/engine.zig | 7 +++++++
+ zig/src/families/inkling2/native.zig | 6 +++---
+ zig/src/platform/environment.zig     | 4 ++--
+ 4 files changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/docs/recipes/inkling-2-small-cuda.md b/docs/recipes/inkling-2-small-cuda.md
+index 8812989..d79def8 100644
+--- a/docs/recipes/inkling-2-small-cuda.md
++++ b/docs/recipes/inkling-2-small-cuda.md
+@@ -34,9 +34,9 @@ and shards), so any exllamav3 1.x pack of the model on the `mul1` codebook loads
+ 
+ A row's bits do not depend on the other streams in its forward or the graph, so graphed decode equals eager decode.
+ How its prompt is cut into chunks leaves them alone only where every prompt kernel keeps one plan at all row counts:
+-mul1 checkpoints by default on bf16 and fp8 KV (TF_INKLING2_PROMPT_DENSE and TF_INKLING2_MIX_PRE default to 0 there),
+-int4 KV with TF_INKLING2_FA2_SLIDING=0 and TF_INKLING2_PROMPT4_FP8=0 as well, other checkpoints with the first two set
+-to 0. There a resumed prompt equals a fresh one (tf-inkling2-engine passes; exact_diag with the prompt cache on).
++every mul1 default config (TF_INKLING2_PROMPT_DENSE and TF_INKLING2_MIX_PRE default to 0 there, and on int4 KV
++TF_INKLING2_FA2_SLIDING and TF_INKLING2_PROMPT4_FP8 too; an explicit setting wins and can break it); other checkpoints
++keep their defaults and hold it only with the first two set to 0 (and on int4 KV the last two as well). There a resumed prompt equals a fresh one (tf-inkling2-engine passes; exact_diag with the prompt cache on).
+ 
+ ## Serving
+ 
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 03212ae..f88342a 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -150,6 +150,13 @@ pub const Engine = struct {
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+         errdefer e.w.deinit();
+         e.m.ops.pre_on = try e.w.rowSwitch("TF_INKLING2_MIX_PRE"); // Modules.load ran before the checkpoint was known
++        if (e.w.mul1 and o.kv4) {
++            // int4 KV on mul1: the attention prompt kernels' row-count plans off unless set (a resumed prompt then equals a
++            // fresh one, as native.snap_cut_invariant declares); Kernels.load read them before the pack and KV were known
++            const env4 = @import("sys").environment;
++            e.m.attn.fa2_sliding = try env4.read(bool, "TF_INKLING2_FA2_SLIDING", false);
++            e.m.attn.prompt4_fp8 = try env4.read(bool, "TF_INKLING2_PROMPT4_FP8", false);
++        }
+         const lp = e.m.launches;
+         const mib = 1 << 20;
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index b62b555..48ca972 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -20,9 +20,9 @@ pub const default_context: i64 = 1048576;
+ pub const max_segments: u32 = 1;
+ pub const prompt_rows: u32 = engine.prompt_rows;
+ /// Inkling 2 prompt passes are taken as chunk-invariant: cache at exact message starts and shared-prefix forks. Measured
+-/// (12-13): true on mul1 checkpoints with their defaults on bf16 and fp8 KV (PROMPT_DENSE and MIX_PRE off by default
+-/// there); int4 KV also needs TF_INKLING2_FA2_SLIDING=0 and TF_INKLING2_PROMPT4_FP8=0, and other checkpoints need
+-/// PROMPT_DENSE=0 MIX_PRE=0 set: otherwise a resumed prompt can differ from a fresh one in its last bits.
++/// (12-13): true for every mul1 default config (PROMPT_DENSE and MIX_PRE off there; on int4 KV also FA2_SLIDING and
++/// PROMPT4_FP8, 0106); explicit settings win and can break it. Other checkpoints keep Mia's defaults: there it holds
++/// only with PROMPT_DENSE=0 MIX_PRE=0 set (and on int4 KV FA2_SLIDING=0 PROMPT4_FP8=0 too).
+ pub const snap_cut_invariant = true;
+ pub const snap_fork = true;
+ pub const window_rows: u32 = engine.window_rows;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 79f1e98..2f6a9c4 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -228,8 +228,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; a call takes that plan by its row count, so a row's bits can depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on), else 1)" },
+     .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
+-    .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank is 1; int4 KV with exact greedy replies under the prompt cache: set 0, with TF_INKLING2_PROMPT4_FP8=0 (at 1, calls of 64 rows and more take FA2 and smaller ones the db4r kernel); ~2% prefill on a GB10 cut)" },
+-    .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1; int4 KV with exact greedy replies under the prompt cache: set 0, with TF_INKLING2_FA2_SLIDING=0 (at 1, one-stream prompt calls take FP8 MMA while other calls take the fold/split kernels))" },
++    .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank: 0 on mul1 EXL3 checkpoints with int4 KV (resumed prompts equal fresh ones; ~2% prefill on a GB10 cut), else 1; other checkpoints keep resumes exact on int4 only with it and TF_INKLING2_PROMPT4_FP8 set to 0 (at 1, calls of 64 rows and more take FA2 and smaller ones the db4r kernel); ~2% prefill on a GB10 cut)" },
++    .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank: 0 on mul1 EXL3 checkpoints with int4 KV, else 1; other checkpoints keep resumes exact on int4 only with it and TF_INKLING2_FA2_SLIDING set to 0 (at 1, one-stream prompt calls take FP8 MMA while other calls take the fold/split kernels))" },
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+-- 
+2.53.0
+

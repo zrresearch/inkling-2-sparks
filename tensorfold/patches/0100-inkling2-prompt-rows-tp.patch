@@ -1,0 +1,127 @@
+From 3bc5046aa6a9f20251ecb9a73fa856f4df683b42 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:58:18 -0700
+Subject: [PATCH] 0100 inkling2 prompt_logprobs at TP > 1: followers get k and
+ the token after each chunk; lpHost publishes its buffers only once all are
+ made; harness rejects an empty corpus (Codex review of 0096-0099)
+
+Leader.chunk sends prompt_logprobs' k (flags bits 8..15) and, when the prompt goes on past the chunk, the next prompt
+token (flag 4, in top_k): followers scored their columns with k = 0 (no candidates from their shards) and the chunk's
+last row against token 0 (the pick's logit lost when it was a follower's column).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig      | 18 +++++++++++++-----
+ zig/src/families/inkling2/engine_main.zig |  5 +++--
+ zig/src/families/inkling2/follow.zig      | 22 +++++++++++++++++-----
+ 3 files changed, 33 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index f321823..e67b9fb 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -512,15 +512,23 @@ pub const Engine = struct {
+ 
+     /// prompt_logprobs' host buffers, made once (page allocator: the fill thread takes nothing from gpa).
+     fn lpHost(e: *Engine) !void {
+-        if (e.lp_host.len > 0) return;
++        if (e.lp_host.len > 0) return; // set last, only once every buffer is made
+         const nv = e.w.share.vocab.len();
+         const world = e.w.share.world;
+         const per = lp_rows * (prompt_score.rec_words + 1);
+         const pa = std.heap.page_allocator;
+-        e.lp_host = try pa.alloc(f32, lp_rows * nv);
+-        e.lp_rec = try pa.alloc(f64, per);
+-        e.lp_all = try pa.alloc(f64, world * per);
+-        if (world > 1) e.lp_gather = try cuda.DeviceBuffer.alloc(e.d, (1 + world) * per * 8);
++        const host = try pa.alloc(f32, lp_rows * nv);
++        errdefer pa.free(host);
++        const rec = try pa.alloc(f64, per);
++        errdefer pa.free(rec);
++        const all = try pa.alloc(f64, world * per);
++        errdefer pa.free(all);
++        var gather: ?cuda.DeviceBuffer = null;
++        if (world > 1) gather = try cuda.DeviceBuffer.alloc(e.d, (1 + world) * per * 8);
++        e.lp_gather = gather;
++        e.lp_rec = rec;
++        e.lp_all = all;
++        e.lp_host = host;
+     }
+ 
+     /// Every rank's `mine` (the same length on every rank) into e.lp_all from `off`, rank-major; one rank: `mine`.
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index f2a59a5..fb3f665 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -1,4 +1,4 @@
+-//! tf-inkling2-engine: the serving engine's checks on one or two ranks (both run the same loop, no plan words).
++//! tf-inkling2-engine: the serving engine's checks on one, two or four ranks (every rank runs the same loop, no plan words).
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const ink = @import("inkling2");
+@@ -11,7 +11,7 @@ const usage = "usage: tf-inkling2-engine graphs|greedy|passes|nll <model dir> <i
+     "          greedy tokens; every arm's logits must equal the 2048 arm's bit for bit (the control must differ)\n" ++
+     "  graphs: decode rows eager in some slots and graphed in others on the same rows; logits must match bit for bit\n" ++
+     "  greedy: each text's prompt pass then greedy decode rows, eager (writes greedy.json: name -> tokens)\n" ++
+-    "  two ranks: TF_INKLING2_RANK, TF_INKLING2_WORLD and NCCL_COMM_ID on both\n";
++    "  two or four ranks: TF_INKLING2_RANK, TF_INKLING2_WORLD and NCCL_COMM_ID on each\n";
+ 
+ const Text = struct { name: []const u8, ids: []u32 };
+ 
+@@ -42,6 +42,7 @@ pub fn main(init: std.process.Init) !u8 {
+         for (v, ids) |x, *id| id.* = @intCast(x.integer);
+         try list.append(a, .{ .name = e.key_ptr.*, .ids = ids });
+     }
++    if (list.items.len == 0) return error.NoTexts; // every check would pass vacuously (or divide by zero) on none
+     const context = if (args.len > 5) try std.fmt.parseInt(usize, args[5], 10) else 32768;
+     const new = if (args.len > 6) try std.fmt.parseInt(usize, args[6], 10) else 64;
+ 
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 20017e4..689e5c1 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -241,9 +241,14 @@ pub const Leader = struct {
+             const w = x.e.states.where(id) orelse return error.SnapshotStale;
+             if (w.at != start or w.slot != x.e.slot) return error.BadChunk;
+         } else if (start != 0 and start != x.e.pos()) return error.BadChunk;
+-        // flags: 1 prompt_logprobs (every rank's passes gather their rows), 2 the first token's logprob row
+-        const lpf: u32 = @as(u32, @intFromBool(x.e.prompt_logprobs != null)) | @as(u32, @intFromBool(x.e.first_k != null)) << 1;
+-        try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0, .flags = lpf }, part);
++        // flags: 1 prompt_logprobs (every rank's passes gather their rows), 2 the first token's logprob row, 4 the
++        // prompt token after the chunk rides in top_k (its last row's pick: every rank scores its own columns of it),
++        // bits 8..15 prompt_logprobs' k (every rank keeps its own best k for rank 0's merge)
++        const plp = x.e.prompt_logprobs;
++        const next: ?u32 = if (plp != null and start + part.len < ids.len) ids[start + part.len] else null;
++        const lpf: u32 = @as(u32, @intFromBool(plp != null)) | @as(u32, @intFromBool(x.e.first_k != null)) << 1 |
++            @as(u32, @intFromBool(next != null)) << 2 | (if (plp) |w| @as(u32, w.k) << 8 else 0);
++        try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0, .flags = lpf, .top_k = next orelse 0 }, part);
+         if (from) |id| try x.e.restoreState(id);
+         return x.e.prefillChunk(ids, start, rows);
+     }
+@@ -356,13 +361,20 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+             .reserve => try e.reserve(@intCast(h.a)),
+             .begin => e.begin(if (h.flags & 1 != 0) .{ .seed = h.seed, .temperature = h.temperature, .top_p = h.top_p, .min_p = h.min_p, .top_k = h.top_k } else null),
+             .chunk => {
+-                // the prompt's ids past this chunk are not needed here: the chunk's own rows carry its positions
++                // the prompt's ids past this chunk are not needed here (the chunk's own rows carry its positions),
++                // but for prompt_logprobs the token after it: its last row's pick
+                 const ids = try e.gpa.alloc(u32, h.a);
+                 defer e.gpa.free(ids);
+                 @memset(ids, 0);
++                if (@as(u64, h.depth) + step.ids.len > ids.len) return error.BadStep;
+                 @memcpy(ids[h.depth..][0..step.ids.len], step.ids);
++                if (h.flags & 4 != 0) {
++                    const end = h.depth + step.ids.len;
++                    if (end >= ids.len) return error.BadStep;
++                    ids[end] = h.top_k;
++                }
+                 if (h.seed != 0) try e.restoreState(h.seed);
+-                e.prompt_logprobs = if (h.flags & 1 != 0) .{} else null;
++                e.prompt_logprobs = if (h.flags & 1 != 0) .{ .k = @intCast((h.flags >> 8) & 0xff) } else null;
+                 e.first_k = if (h.flags & 2 != 0) 0 else null;
+                 defer {
+                     e.prompt_logprobs = null;
+-- 
+2.53.0
+

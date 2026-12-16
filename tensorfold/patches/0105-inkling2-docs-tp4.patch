@@ -1,0 +1,51 @@
+From 912301c5ae590baf04211ff2885035b4fecfd7d9 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:45:13 -0700
+Subject: [PATCH] 0105 inkling2 docs (Codex on 0104): TP=4 refusal texts say
+ every host/rank; R_WHOLE field comment matches its default
+
+Codex on 0104: no new race, size or bit-exactness defect; open: direct tests of envWord, follower allocation before
+ready, and TP=4 default pack loading (to come from the TP=2 and TP=4 device runs).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/native.zig       | 4 ++--
+ zig/src/families/inkling2/pack_weights.zig | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index e59eee4..b62b555 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -355,12 +355,12 @@ pub fn readyDigest(shards: [32]u8, c: *const cfg.Config, cap: usize, lim: ?pictu
+ /// The server's words for this family's refusals.
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return admission.explain(err) orelse switch (err) {
+-        error.NoCommId => "Inkling 2's ranks meet over NCCL: set NCCL_COMM_ID to rank 0's address:port on both hosts",
++        error.NoCommId => "Inkling 2's ranks meet over NCCL: set NCCL_COMM_ID to rank 0's address:port on every host",
+         error.UnexpectedInkling2Tensor => "a tensor is not stored as the Inkling 2 EXL3 pack stores it (the log names it)",
+         error.NotExl3 => "Inkling 2 on CUDA reads EXL3 packs: config.json needs a quantization_config with quant_method exl3",
+         error.UnsupportedExl3 => "this EXL3 checkpoint is neither an exllamav3 1.x pack on mul1 nor mcg routed experts beside BF16 dense weights, the forms validated here",
+         error.CheckpointBytesDiffer => "the ranks' packs or settings differ (every TF_INKLING2_* setting but RANK and WORLD counts): copy the same pack to every host and start every rank alike",
+-        error.NoVision => "images need --vision on both ranks (rank 0 runs the tower from the pack's vision.safetensors)",
++        error.NoVision => "images need --vision on every rank (rank 0 runs the tower from the pack's vision.safetensors)",
+         error.ImagePlaceholders => "the prompt's image placeholders do not match its pictures",
+         error.ImageTooLarge => pictures.Offer.explain(error.ImageTooLarge).?,
+         error.Inkling2NoRollback => "Inkling 2 rolls a window back only right after its verify (another forward ran in between)",
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index c524d6d..e4217c5 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -96,7 +96,7 @@ pub const Weights = struct {
+     share: shard.Share,
+     is_modelopt: bool = false, // ModelOpt NVFP4/MXFP8 routed experts (else EXL3)
+     bf16_dense: bool = false, // attention projections and head BF16: ModelOpt, or EXL3 experts alone
+-    exl3_r_whole: bool = false, // TF_INKLING2_EXL3_R_WHOLE (default off): see Attention.r_slice
++    exl3_r_whole: bool = false, // TF_INKLING2_EXL3_R_WHOLE (default on for EXL3 dense; load sets it): see Attention.r_slice
+     mul1: bool = false, // EXL3 mul1 routed experts: the row-invariant defaults (PROMPT_DENSE, MIX_PRE off; rowSwitch)
+     dense_fp8: bool = false, // TF_INKLING2_DENSE_FP8: the layers' projections are 8-bit (Linear.q8), no bf16 copy
+     head_fp8: bool = false, // TF_INKLING2_HEAD_FP8: the head is 8-bit (Linear.q8), no bf16 copy
+-- 
+2.53.0
+

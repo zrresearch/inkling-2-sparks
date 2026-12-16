@@ -1,0 +1,109 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index b5c7430..c3f4280 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -875,3 +875,10 @@ extern "C" __global__ void tf_exl3_down_combine_nd(const DownArgs a) {
+     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
+ }
+ }  // namespace tf_exl3
++
++// tf_exl3_grouped_dec_1 with 2- and 4-bit tiles at 18 k tiles a warp on warp_tiles_fixed (TF_INKLING2_EXL3_DEC_FIXED):
++// the same sums and z. Defined last, so the others keep their SASS.
++extern "C" __global__ void tf_exl3_grouped_dec_1f(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index 788a21d..03a2c0f 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -62,9 +62,57 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
+     tf_common::cp_wait<0>();
+ }
+ 
++// TF_INKLING2_EXL3_DEC_FIXED: warp_tiles<CB, K2, NT, AHEAD, 1> with the warp's NKT k tiles a compile-time count (the
++// next tile's lookahead test resolves at compile time) and, at LO, the upper 8 members' activation words a literal zero
++// (the item's 16-member tile has at most 8 live members, so r1 < 0 on every lane). The same words, decode, MMAs and k
++// order: warp_tiles' sums.
++template <int CB, int K2, int NT, int NKT, bool LO>
++__device__ __forceinline__ void warp_tiles_fixed(const uint32_t* T, int ntiles, int kt0, int nt0, const half* (&x0)[1],
++                                                 const half* (&x1)[1], const int (&r0)[1], const int (&r1)[1], int lane,
++                                                 float (&acc)[1][NT][2][4]) {
++    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
++    const bool ok0 = r0[0] >= 0, ok1 = !LO && r1[0] >= 0;
++    const size_t kstride = (size_t)ntiles * TW;
++    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    uint32_t nx[NT][LW];
++#pragma unroll
++    for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tb + j * TW, lane, nx[j]);
++#pragma unroll 3
++    for (int i = 0; i < NKT; ++i) {
++        uint32_t w[NT][LW];
++#pragma unroll
++        for (int j = 0; j < NT; ++j)
++#pragma unroll
++            for (int l = 0; l < LW; ++l) w[j][l] = nx[j][l];
++        if (i + 1 < NKT) {
++#pragma unroll
++            for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tb + (size_t)(i + 1) * kstride + j * TW, lane, nx[j]);
++        }
++        const int k = (kt0 + i) * 16;
++        uint32_t a[4];
++        a[0] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k) : 0u;
++        a[2] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k + 8) : 0u;
++        if constexpr (LO) {
++            a[1] = 0u;
++            a[3] = 0u;
++        } else {
++            a[1] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k) : 0u;
++            a[3] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k + 8) : 0u;
++        }
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            uint32_t b0[2], b1[2];
++            decode_lane<K2, CB>(w[j], lane, b0, b1);
++            mma16816(acc[0][j][0], a, b0);
++            mma16816(acc[0][j][1], a, b1);
++        }
++    }
++}
++
+ // grouped_body<CB, DEC_NT, DEC_W, LOAD, 1> with the shared sums and the rings in one buffer: the same programs, k order
+ // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
+-template <int CB, int LOAD>
++// FIXED (tf_exl3_grouped_dec_1f): 2- and 4-bit tiles at 18 k tiles a warp through warp_tiles_fixed.
++template <int CB, int LOAD, bool FIXED = false>
+ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
+     if (u >= a.ucount[0]) return;
+@@ -109,7 +157,29 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+ #pragma unroll
+             for (int c = 0; c < 4; ++c) acc[0][i][h][c] = 0.f;
+ 
+-    switch (k2) {
++    bool fixed = false;
++    if constexpr (FIXED) {
++        if (per_warp == 18 && (k2 == 4 || k2 == 8)) {
++            bool lo = true;   // every upper row empty: r1 < 0 on every lane
++#pragma unroll
++            for (int q = 8; q < M; ++q) lo &= rows_sh[q] < 0;
++            if (k2 == 4) {
++                if (lo) {
++                    warp_tiles_fixed<CB, 4, NT, 18, true>(T, NTILES, kt0, nt0, x0, x1, r0, r1, lane, acc);
++                } else {
++                    warp_tiles_fixed<CB, 4, NT, 18, false>(T, NTILES, kt0, nt0, x0, x1, r0, r1, lane, acc);
++                }
++            } else {
++                if (lo) {
++                    warp_tiles_fixed<CB, 8, NT, 18, true>(T, NTILES, kt0, nt0, x0, x1, r0, r1, lane, acc);
++                } else {
++                    warp_tiles_fixed<CB, 8, NT, 18, false>(T, NTILES, kt0, nt0, x0, x1, r0, r1, lane, acc);
++                }
++            }
++            fixed = true;
++        }
++    }
++    if (!fixed) switch (k2) {
+         case DEC_RING_K2:
+             warp_tiles_ring<CB, DEC_RING_K2, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;

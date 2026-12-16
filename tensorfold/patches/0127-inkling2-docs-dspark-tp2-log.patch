@@ -1,0 +1,31 @@
+From c11c0ba5c4e17943d2494f22239a268912320ee1 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:56:50 -0700
+Subject: [PATCH 2/2] 0127 docs (Codex sign-off review of 0124-0125): when the
+ DSPARK_TP2 fallback is logged, per setting and rank count
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ docs/recipes/inkling-2-small-cuda.md | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/docs/recipes/inkling-2-small-cuda.md b/docs/recipes/inkling-2-small-cuda.md
+index 5866f7f..e9243fa 100644
+--- a/docs/recipes/inkling-2-small-cuda.md
++++ b/docs/recipes/inkling-2-small-cuda.md
+@@ -51,8 +51,9 @@ TF_INKLING2_RANK=$RANK TF_INKLING2_WORLD=2 NCCL_COMM_ID=<head address>:<port> TF
+ `--context 131072 --parallel 4` gives four streams of 128K. The KV cache is bf16 unless `--kv-cache fp8` or `int4`.
+ `--drafter /model` reads the bundled DSpark drafter (`mtp.safetensors`, 7 drafts a block). At TP=2 it is split over
+ both ranks by default (TF_INKLING2_DSPARK_TP2 is 1 at two ranks) when the head is resident 8-bit or bf16 and the drafter
+-runs FP8 (TF_INKLING2_DSPARK_FP8, default 1); at two ranks with an EXL3 head or FP8 off the engine logs why and rank 0
+-drafts alone, as it does without a log line at TP=4 or with TF_INKLING2_DSPARK_TP2=0. Without `--drafter` there is no
++runs FP8 (TF_INKLING2_DSPARK_FP8, default 1). Otherwise rank 0 drafts alone: at two ranks with an EXL3 head or FP8 off
++the engine logs why (DSPARK_TP2 unset or 1); with TF_INKLING2_DSPARK_TP2=0, or unset at TP=4, it says nothing; =1 at
++TP=4 logs that the split needs two ranks. Without `--drafter` there is no
+ DSpark drafter, but a structured-output request's grammar can still propose tokens and TF_INKLING2_COPY_DRAFTS=1
+ (default 0) adds copies from the stream's context; the target verifies every proposed token. `--no-drafts` turns
+ proposals off for served requests altogether (no grammar-window growth, no copies): every stream decodes one token a
+-- 
+2.53.0
+

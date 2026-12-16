@@ -1,0 +1,193 @@
+From 9595cc032b07352a67d64e58343a1e163708c0fe Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:59:32 -0700
+Subject: [PATCH] 0102 inkling2 review fixes (Codex on 0100-0101):
+ prompt_logprobs buffers made at start, ranks agree on the row switches and
+ the follow protocol
+
+- Engine.prepareLogprobs at open (before ready): no rank allocates between a chunk's dispatch and its gathers, so a
+  failed allocation cannot leave the other ranks in a collective; promptRows refuses if unprepared (every rank alike).
+- readyDigest binds Engine.settingsWord: effective PROMPT_DENSE / MIX_PRE / EXPERTS_WIDE and the follow protocol
+  revision (2: chunks carry k and the lookahead token), so mixed settings or mixed 0100/pre-0100 binaries refuse at
+  ready (digest tests added).
+- The weights' errdefer comes before rowSwitch; EXPERTS_WIDE's field default and comment match its 0 default; the
+  int4 switches' registry text says what each kernel choice is; the harness usage names one rank.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig      | 25 ++++++++++++++++++++---
+ zig/src/families/inkling2/engine_main.zig |  3 ++-
+ zig/src/families/inkling2/experts.zig     |  7 ++++---
+ zig/src/families/inkling2/native.zig      | 25 ++++++++++++++---------
+ zig/src/platform/environment.zig          |  4 ++--
+ 5 files changed, 45 insertions(+), 19 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index b76337f..2e10086 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -63,6 +63,9 @@ pub const Reader = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, w
+ /// Rows a prompt_logprobs pass takes: the sampler gathers whole rows this many at a time.
+ pub const lp_rows = shared_rows;
+ 
++/// The follow (rank 0 -> others) protocol revision: 2 since chunks carry prompt_logprobs' k and lookahead token.
++pub const follow_protocol: u64 = 2;
++
+ pub const Engine = struct {
+     gpa: std.mem.Allocator,
+     io: std.Io,
+@@ -144,8 +147,8 @@ pub const Engine = struct {
+         e.batch_sample = try env.read(bool, "TF_INKLING2_BATCH_SAMPLE", true);
+         const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+-        e.m.ops.pre_on = try e.w.rowSwitch("TF_INKLING2_MIX_PRE"); // Modules.load ran before the checkpoint was known
+         errdefer e.w.deinit();
++        e.m.ops.pre_on = try e.w.rowSwitch("TF_INKLING2_MIX_PRE"); // Modules.load ran before the checkpoint was known
+         const lp = e.m.launches;
+         const mib = 1 << 20;
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+@@ -505,13 +508,29 @@ pub const Engine = struct {
+     /// lp_logits: prompt_logprobs' head, and the NLL harness's, so both read the same logits.
+     pub fn headChunk(e: *Engine, b: *fw.Buffers, shape: fw.Shape, r: usize, m: usize) !u64 {
+         if (m == 0 or m > lp_rows) return error.BadChunk;
+-        if (e.lp_logits == null) e.lp_logits = try cuda.DeviceBuffer.alloc(e.d, lp_rows * e.w.share.vocab.len() * 4);
++        if (e.lp_logits == null) e.lp_logits = try cuda.DeviceBuffer.alloc(e.d, lp_rows * e.w.share.vocab.len() * 4); // the harness; the server's is made at init
+         const f = e.forward(b, shape);
+         try f.headRows(b.normed + r * @as(usize, e.c.hidden) * 2, m, e.lp_logits.?.ptr);
+         return e.lp_logits.?.ptr;
+     }
+ 
+     /// prompt_logprobs' host buffers, made once (page allocator: the fill thread takes nothing from gpa).
++    /// prompt_logprobs' buffers (head logits, host rows, the gathers), made before the engine serves: every rank
++    /// either has them or failed to start. About lp_rows x this rank's vocabulary x 4 bytes on the device and the host.
++    pub fn prepareLogprobs(e: *Engine) !void {
++        if (e.lp_logits == null) e.lp_logits = try cuda.DeviceBuffer.alloc(e.d, lp_rows * e.w.share.vocab.len() * 4);
++        try e.lpHost();
++    }
++
++    /// The effective row switches and the follow protocol's revision, for the ranks' ready agreement (native.readyDigest):
++    /// bit 0 PROMPT_DENSE, 1 MIX_PRE, 2 EXPERTS_WIDE; bits 8.. the chunk protocol (2: k and the lookahead token, 0100).
++    pub fn settingsWord(e: *const Engine) u64 {
++        return @as(u64, @intFromBool(e.m.prompt != null)) | @as(u64, @intFromBool(e.m.ops.pre_on)) << 1 |
++            @as(u64, @intFromBool(e.m.experts.wide_mul1)) << 2 | @as(u64, follow_protocol) << 8;
++    }
++
++    /// Made once at init (Engine.prepareLogprobs), never between a chunk's dispatch and its gathers: a rank that failed
++    /// an allocation there would leave the others waiting in the collective.
+     fn lpHost(e: *Engine) !void {
+         if (e.lp_host.len > 0) return; // set last, only once every buffer is made
+         const nv = e.w.share.vocab.len();
+@@ -562,7 +581,7 @@ pub const Engine = struct {
+         const world = sh.world;
+         const kk: usize = @min(want.k, logprob.max_top);
+         const rw = prompt_score.rec_words;
+-        try e.lpHost();
++        if (e.lp_host.len == 0 or e.lp_logits == null) return error.Inkling2LogprobsUnprepared; // the same on every rank
+         var r: usize = 0;
+         while (r < n) : (r += lp_rows) {
+             const m: usize = @min(lp_rows, n - r); // usize: @min with the comptime lp_rows would narrow to u8
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index fb3f665..1b2cf6a 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -11,7 +11,8 @@ const usage = "usage: tf-inkling2-engine graphs|greedy|passes|nll <model dir> <i
+     "          greedy tokens; every arm's logits must equal the 2048 arm's bit for bit (the control must differ)\n" ++
+     "  graphs: decode rows eager in some slots and graphed in others on the same rows; logits must match bit for bit\n" ++
+     "  greedy: each text's prompt pass then greedy decode rows, eager (writes greedy.json: name -> tokens)\n" ++
+-    "  two or four ranks: TF_INKLING2_RANK, TF_INKLING2_WORLD and NCCL_COMM_ID on each\n";
++    "  one rank: as is (TF_INKLING2_ONE_RANK=1 only for the server); two or four ranks: TF_INKLING2_RANK,\n" ++
++    "  TF_INKLING2_WORLD and NCCL_COMM_ID on each\n";
+ 
+ const Text = struct { name: []const u8, ids: []u32 };
+ 
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 09c4359..f3e4ae9 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -133,9 +133,10 @@ pub const Kernels = struct {
+     mxfp8: ?Mxfp8 = null,
+     /// TF_INKLING2_PDL (Modules.load sets it): tf_exl3_grouped_dec_1 launches dependent (it opens with tf_pdl::enter()).
+     pdl: bool = false,
+-    /// TF_INKLING2_EXPERTS_WIDE (default 1): mul1 calls of wide_from rows or more take 32-member items on core's wide
+-    /// kernel; 0 keeps 16-member items at every row count (a row's expert sums on one kernel whatever its call's rows).
+-    wide_mul1: bool = true,
++    /// TF_INKLING2_EXPERTS_WIDE (default 0): 1 makes mul1 calls of wide_from rows or more take 32-member items on
++    /// core's wide kernel; 0 keeps 16-member items at every row count (one kernel whatever the call's rows, and faster
++    /// on GB10).
++    wide_mul1: bool = false,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         var main = try ex.Experts.load(d);
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 1a11924..fe0309c 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -157,7 +157,8 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     own.e.exchange = .{ .nccl = .{ .lib = &own.lib.?, .comm = own.comm, .group = &own.group.?, .ordered = try @import("forward.zig").orderedFromEnv() } };
+     const hashing = content.?;
+     content = null;
+-    own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o));
++    try own.e.prepareLogprobs(); // before ready: no rank allocates between a chunk's dispatch and its gathers
++    own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o), own.e.settingsWord());
+     try load_cache.finishAfter(.{ io, own.e.checkpoint_digest }, cuda.tp_watch.ready);
+     // rank 0 admits by the smallest room of the ranks
+     var peer: ?Peer = null;
+@@ -337,12 +338,13 @@ pub fn kvFormat(o: Options) u64 {
+     return if (o.kv4) 2 else @intFromBool(o.kv8);
+ }
+ 
+-pub fn readyDigest(shards: [32]u8, c: *const cfg.Config, cap: usize, lim: ?pictures.Limits, kv: u64) [32]u8 {
++pub fn readyDigest(shards: [32]u8, c: *const cfg.Config, cap: usize, lim: ?pictures.Limits, kv: u64, settings: u64) [32]u8 {
+     var h = std.crypto.hash.sha2.Sha256.init(.{});
+     h.update(&shards);
+     c.hash(&h);
+     const shape = [4]u64{ cap, if (lim) |l| l.image_tokens else 0, if (lim) |l| l.max_images else 0, kv };
+     h.update(std.mem.sliceAsBytes(&shape));
++    if (settings != 0) h.update(std.mem.asBytes(&settings)); // Engine.settingsWord: row switches + follow protocol
+     return h.finalResult();
+ }
+ 
+@@ -421,13 +423,16 @@ test "native: the ready digest binds the config the engine runs, so a config-onl
+     const b = try cfg.parse(gpa, other);
+     try std.testing.expect(a.eps != b.eps);
+     const shards: [32]u8 = @splat(7);
+-    const base = readyDigest(shards, &a, capacity(131072), null, 0);
+-    try std.testing.expectEqual(base, readyDigest(shards, &try cfg.parse(gpa, text), capacity(131072), null, 0));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &b, capacity(131072), null, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(1048576), null, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), .{ .image_tokens = 1024, .max_images = 8 }, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(@splat(8), &a, capacity(131072), null, 0)));
+-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), null, 1)));
+-    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1), &readyDigest(shards, &a, capacity(131072), null, 2)));
++    const base = readyDigest(shards, &a, capacity(131072), null, 0, 0);
++    try std.testing.expectEqual(base, readyDigest(shards, &try cfg.parse(gpa, text), capacity(131072), null, 0, 0));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &b, capacity(131072), null, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(1048576), null, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), .{ .image_tokens = 1024, .max_images = 8 }, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(@splat(8), &a, capacity(131072), null, 0, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), null, 1, 0)));
++    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0), &readyDigest(shards, &a, capacity(131072), null, 2, 0)));
++    // the effective row switches and the follow protocol: ranks that differ in either refuse at ready
++    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0x200), &readyDigest(shards, &a, capacity(131072), null, 1, 0x203)));
++    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1, 0x100), &readyDigest(shards, &a, capacity(131072), null, 1, 0x200)));
+     try std.testing.expectEqual(@as(u64, 2), kvFormat(.{ .context = 1, .drafts = false, .kv8 = true, .kv4 = true }));
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 6b8da92..32e057e 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -228,8 +228,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; a call takes that plan by its row count, so a row's bits can depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on), else 1)" },
+     .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
+-    .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank is 1; int4 KV with exact greedy replies under the prompt cache: set 0, with TF_INKLING2_PROMPT4_FP8=0: the FA2 kernel runs from 64 rows, the db4r kernel below; ~2% prefill on a GB10 cut)" },
+-    .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1; int4 KV with exact greedy replies under the prompt cache: set 0, with TF_INKLING2_FA2_SLIDING=0: decode rows take the fold/split kernels, not FP8 MMA)" },
++    .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank is 1; int4 KV with exact greedy replies under the prompt cache: set 0, with TF_INKLING2_PROMPT4_FP8=0 (at 1, calls of 64 rows and more take FA2 and smaller ones the db4r kernel); ~2% prefill on a GB10 cut)" },
++    .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1; int4 KV with exact greedy replies under the prompt cache: set 0, with TF_INKLING2_FA2_SLIDING=0 (at 1, one-stream prompt calls take FP8 MMA while other calls take the fold/split kernels))" },
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+-- 
+2.53.0
+

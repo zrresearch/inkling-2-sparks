@@ -1,0 +1,53 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index b5c7430..bac37e7 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -426,6 +426,12 @@ extern "C" __global__ void tf_exl3_grouped_dec_1(tf_exl3::GroupedArgs a) {
+     tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
++// screen: tf_exl3_grouped_dec_1 with the reduction columns swizzled (same sums, same order)
++extern "C" __global__ void tf_exl3_grouped_dec_1s(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
+ // tf_exl3_grouped_dec_1 with the grid's x and y swapped (TF_INKLING2_EXL3_DEC_SWAP): x the 64-column block, y the item,
+ // so CTAs dispatched one after another read adjacent column strips of one expert. Each CTA's work and z are the same.
+ extern "C" __global__ void tf_exl3_grouped_dec_1t(tf_exl3::GroupedArgs a) {
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index 788a21d..f00637b 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -64,7 +64,7 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
+ 
+ // grouped_body<CB, DEC_NT, DEC_W, LOAD, 1> with the shared sums and the rings in one buffer: the same programs, k order
+ // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
+-template <int CB, int LOAD>
++template <int CB, int LOAD, bool SWZ = false>
+ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
+     if (u >= a.ucount[0]) return;
+@@ -142,7 +142,8 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+     for (int i = 0; i < NT; ++i)
+ #pragma unroll
+         for (int h = 0; h < 2; ++h) {
+-            const int col = i * 16 + h * 8 + 2 * t;
++            // SWZ: columns XOR (row & 3) << 3 at both ends: a warp's stores spread over the banks (8-way at 64 words)
++            const int col = (i * 16 + h * 8 + 2 * t) ^ (SWZ ? (g & 3) << 3 : 0);
+             red[warp][g][col] = acc[0][i][h][0];
+             red[warp][g][col + 1] = acc[0][i][h][1];
+             red[warp][g + 8][col] = acc[0][i][h][2];
+@@ -153,9 +154,10 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+         const int row = idx / (NT * 16), col = idx % (NT * 16);
+         const int r = rows_sh[row];
+         if (r < 0) continue;
+-        float s = red[0][row][col];
++        const int sc = col ^ (SWZ ? (row & 3) << 3 : 0);
++        float s = red[0][row][sc];
+ #pragma unroll
+-        for (int w = 1; w < W; ++w) s += red[w][row][col];
++        for (int w = 1; w < W; ++w) s += red[w][row][sc];
+         a.z[(((size_t)mat * a.sk + split) * a.p + r) * a.n + nt0 * 16 + col] = s;
+     }
+ }

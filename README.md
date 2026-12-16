@@ -165,7 +165,8 @@ and comes out of the context cache.
 ## Low-bit builds on TensorFold
 
 Our own EXL3 `mul1` packs of the model (ExLlamaV3), served by Mia AI Lab's
-[Inkling TensorFold recipe](https://github.com/MiaAI-Lab/Inkling-2-Small-DGX-Sparks) v1.2 with our patches (0090 onward).
+[Inkling TensorFold recipe](https://github.com/MiaAI-Lab/Inkling-2-Small-DGX-Sparks) v1.2 with our patches 0090 to 0128
+(folder [`tensorfold/`](tensorfold/)).
 Bits per layer were chosen by measured KL divergence to the source on 16,376 held-out positions (WikiText and Python
 source). Attention is at 6 bits and the output head at 8 in both packs.
 
@@ -196,7 +197,34 @@ source). Attention is at 6 bits and the output head at 8 in both packs.
   this test on that image.
 - Speed: greedy 256-token replies, median of three, cold prompts; a different bench from the tables above.
 
-The packs and the TensorFold recipe folder are not public yet, and the write-up on the site does not yet include these builds.
+Packs on Hugging Face: [umzcio/Inkling-2-Small-EXL3-mul1-4.0bpw](https://huggingface.co/umzcio/Inkling-2-Small-EXL3-mul1-4.0bpw)
+(four Sparks, 284.1 GiB) and [umzcio/Inkling-2-Small-EXL3-mul1-2.51bpw](https://huggingface.co/umzcio/Inkling-2-Small-EXL3-mul1-2.51bpw)
+(two Sparks, 186.5 GiB with the BF16 head and the DSpark draft model). The recipe folder [`tensorfold/`](tensorfold/)
+is Mia AI Lab's recipe v1.2 at `bea5f8f` (Apache-2.0) with our patches 0090 to 0128, the release settings of both builds,
+our checks and the SHA-256 of every file in both repos; [`tensorfold/NOTICE.md`](tensorfold/NOTICE.md) lists what we
+changed. The release image carries patches 0001 to 0128. Tier 2 ran on our images with patches to 0113 (four Sparks)
+and to 0118 (two Sparks); on the release image the greedy replies and log-probabilities are the same as on those
+images. The [write-up](https://www.zrresearch.org/research/inkling-2-small-on-sparks) covers both builds (sections 8
+to 14).
+
+**Setup, four Sparks** (RoCE fabric, the pack on every Spark at the same path, Docker with the NVIDIA runtime):
+
+```bash
+hf download umzcio/Inkling-2-Small-EXL3-mul1-4.0bpw --local-dir /path/to/Inkling-2-Small-EXL3-mul1-4.0bpw   # on every Spark
+cd tensorfold && cp four-sparks.env .env     # worker hosts, MASTER_ADDR, MODEL_DIR
+./scripts/prepare.sh                         # builds the image (TensorFold + patches 0001-0128) and ships it to the workers
+./start.sh                                   # loads in about 10 minutes
+python3 checks/exact_diag.py --url http://localhost:8893 --model Inkling-2-Small-mul1-TP4   # EXACT-DIAG PASS expected
+```
+
+**Setup, two Sparks** (one QSFP cable, the pack on both Sparks at the same path):
+
+```bash
+hf download umzcio/Inkling-2-Small-EXL3-mul1-2.51bpw --local-dir /path/to/Inkling-2-Small-EXL3-mul1-2.51bpw   # on both Sparks
+cd tensorfold && cp two-sparks.env .env      # worker host, MASTER_ADDR, MODEL_DIR
+./scripts/prepare.sh && ./start.sh
+(cd tools && API_URL=http://localhost:8893 MODEL=Inkling-2-Small-mul1-TP2 python3 exact.py)   # PASS expected, drafts included
+```
 
 ## Known faults and their fixes
 

@@ -1,0 +1,128 @@
+From b9620d5e7e4984d21e1646a22646c42ea1faf79d Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:43:29 -0700
+Subject: [PATCH 1/2] 0120 inkling2: a grammar-redrawn first token gets its own
+ logprob row (Codex sign-off review of 0115-0119)
+
+The prompt's end scored the unconstrained first pick into first_words. When a grammar changed the first token
+(firstMaskedFn -> redraw), the stream kept that row and forToken gave the new token a NaN logprob (top_logprobs 0),
+which the server refuses to serialize. Reachable on the plain target before, and with DSpark since 0118. redrawFirst
+now takes the stream's logprobs k and, after drawing under the mask, scores the drawn token on the UNMASKED saved
+prompt logits (firstRowAt, the same tobf + gather + logprobRows as the prompt-end row); followers join that gather
+(redraw flag 1); follow_protocol 2 -> 3 so mixed ranks refuse at ready. Unchanged when the grammar keeps the pick (the
+same logits, the same arithmetic) and for requests without logprobs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig | 18 ++++++++++++++----
+ zig/src/families/inkling2/follow.zig |  9 +++++----
+ zig/src/families/inkling2/lanes.zig  |  5 ++++-
+ 3 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 8988614..cfdc880 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -65,7 +65,7 @@ pub const Reader = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, w
+ pub const lp_rows = shared_rows;
+ 
+ /// The follow (rank 0 -> others) protocol revision: 2 since chunks carry prompt_logprobs' k and lookahead token.
+-pub const follow_protocol: u64 = 2;
++pub const follow_protocol: u64 = 3; // 3: redraw flag 1 = the redrawn first token's logprob row (0120)
+ 
+ pub const Engine = struct {
+     gpa: std.mem.Allocator,
+@@ -657,10 +657,15 @@ pub const Engine = struct {
+     /// The first token's logprob row (row `row` of b's logits, the prompt's last), for a stream with logprobs: every
+     /// rank runs the gather; rank 0 keeps the words in first_words.
+     fn firstRow(e: *Engine, b: *fw.Buffers, row: usize, pick: u32, k: u8) !void {
++        return e.firstRowAt(b.logits.ptr + row * e.w.share.vocab.len() * 4, pick, k);
++    }
++
++    /// firstRow from a row of fp32 logits at `logits` (this rank's vocab columns): every rank gathers.
++    fn firstRowAt(e: *Engine, logits: u64, pick: u32, k: u8) !void {
+         const sh = e.w.share;
+         const nv = sh.vocab.len();
+         const real = @min(nv, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
+-        try ops.tobf(&e.m.ops, e.stream, b.logits.ptr + row * nv * 4, 1, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
++        try ops.tobf(&e.m.ops, e.stream, logits, 1, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
+         try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, 1);
+         if (sh.rank != 0) {
+             try e.stream.synchronize();
+@@ -693,8 +698,11 @@ pub const Engine = struct {
+         try f.run(st, &item);
+     }
+ 
+-    /// Redraw the bound slot's first token from its saved prompt logits under rank 0's grammar mask (`bits`).
+-    pub fn redrawFirst(e: *Engine, first: u64, bits: u64, words: usize) !u32 {
++    /// Redraw the bound slot's first token from its saved prompt logits under rank 0's grammar mask (`bits`). With
++    /// `row_k` (a stream with logprobs), the redrawn token's row is then scored on the UNMASKED logits into first_words,
++    /// every rank joining that gather too (0120: the prompt-end row scored the unconstrained pick, so a grammar that
++    /// changed the first token left it a NaN logprob).
++    pub fn redrawFirst(e: *Engine, first: u64, bits: u64, words: usize, row_k: ?u8) !u32 {
+         const pl = e.prompt_logits orelse return error.Inkling2NoSlot;
+         const sh = e.w.share;
+         const n = sh.vocab.len();
+@@ -705,6 +713,7 @@ pub const Engine = struct {
+         if (sh.rank != 0) {
+             try e.stream.synchronize();
+             try e.gathered();
++            if (row_k) |k| try e.firstRowAt(logits, 0, k);
+             return 0;
+         }
+         if (bits != 0) try e.smp.maskAt(e.stream, 0, 1, bits, words);
+@@ -713,6 +722,7 @@ pub const Engine = struct {
+         var t: [1]u32 = .{0};
+         try e.smp.drawFullRows(e.stream, 1, &.{r_rule}, &meta, &t);
+         try e.gathered();
++        if (row_k) |k| try e.firstRowAt(logits, t[0], k);
+         return t[0];
+     }
+ 
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index af3dbb7..18b3e81 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -254,9 +254,10 @@ pub const Leader = struct {
+     }
+ 
+     /// Redraw the bound slot's first token under rank 0's grammar mask (`bits`).
+-    pub fn redraw(x: *Leader, first: u64, bits: u64, words: usize) !u32 {
+-        try x.send(.{ .kind = @backingInt(Kind.redraw), .a = first }, &.{});
+-        return x.e.redrawFirst(first, bits, words);
++    pub fn redraw(x: *Leader, first: u64, bits: u64, words: usize, row_k: ?u8) !u32 {
++        // flags: 1 the redrawn token's logprob row (every rank joins its gather; 0120)
++        try x.send(.{ .kind = @backingInt(Kind.redraw), .a = first, .flags = @intFromBool(row_k != null) }, &.{});
++        return x.e.redrawFirst(first, bits, words, row_k);
+     }
+ 
+     /// Several streams' rows in one forward on every rank: parts' slots and rows, then ids.
+@@ -404,7 +405,7 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+                 defer e.window_k = null;
+                 try e.verifyShared(parts[0..k], h.flags & 1 != 0);
+             },
+-            .redraw => _ = try e.redrawFirst(h.a, 0, 0),
++            .redraw => _ = try e.redrawFirst(h.a, 0, 0, if (h.flags & 1 != 0) 0 else null),
+             .images => {
+                 var spans: [64]vision.Span = undefined;
+                 try e.images(null, try pictures.fromWords(step.ids, &spans));
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 908a0f2..4bc8b16 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -353,7 +353,10 @@ pub const Lanes = struct {
+         const placed = try self.putBits(0, 1, mask);
+         if (placed.dev == 0) return error.InvalidGrammarMasks;
+         try self.x.bind(l.slot);
+-        return self.take(try self.x.redraw(position, placed.dev, placed.words));
++        const t = try self.x.redraw(position, placed.dev, placed.words, s.logprobs);
++        // 0120: the row of the token the grammar chose (scored on the unmasked logits), not the unconstrained pick's
++        if (s.logprobs) |k| l.first_row = lanes.LogprobRow.fromWords(&self.x.e.first_words, t, k);
++        return self.take(t);
+     }
+ 
+     fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
+-- 
+2.53.0
+

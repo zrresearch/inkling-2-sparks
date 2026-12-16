@@ -1,0 +1,136 @@
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index fe2de15..c9df42b 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -3,7 +3,10 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const ink = @import("inkling2");
+ 
+-const usage = "usage: tf-inkling2-engine graphs|greedy <model dir> <ids.json> <out dir> [context] [new]\n" ++
++const usage = "usage: tf-inkling2-engine graphs|greedy|passes <model dir> <ids.json> <out dir> [context] [new]\n" ++
++    "  passes: each text prefilled in passes of 2048..1 rows, its last prompt rows fed as decode rows, and a negative\n" ++
++    "          control (one prompt token changed); then `new` decode rows teacher-forced with the 2048-pass arm's\n" ++
++    "          greedy tokens; every arm's logits must equal the 2048 arm's bit for bit (the control must differ)\n" ++
+     "  graphs: decode rows eager in some slots and graphed in others on the same rows; logits must match bit for bit\n" ++
+     "  greedy: each text's prompt pass then greedy decode rows, eager (writes greedy.json: name -> tokens)\n" ++
+     "  two ranks: TF_INKLING2_RANK, TF_INKLING2_WORLD and NCCL_COMM_ID on both\n";
+@@ -20,7 +23,8 @@ pub fn main(init: std.process.Init) !u8 {
+         return 2;
+     }
+     const graphs = std.mem.eql(u8, args[1], "graphs");
+-    if (!graphs and !std.mem.eql(u8, args[1], "greedy")) {
++    const passes = std.mem.eql(u8, args[1], "passes");
++    if (!graphs and !passes and !std.mem.eql(u8, args[1], "greedy")) {
+         std.debug.print("{s}", .{usage});
+         return 2;
+     }
+@@ -59,6 +63,20 @@ pub fn main(init: std.process.Init) !u8 {
+     var out = try std.Io.Dir.cwd().openDir(io, args[4], .{});
+     defer out.close(io);
+     const r0 = place.rank == 0;
++    if (passes) {
++        e.graphs.settings.on = false;
++        var bad: usize = 0;
++        var negctl_seen: usize = 0;
++        for (list.items) |t| {
++            const r = try passesText(e, a, t.ids, new);
++            bad += r.bad;
++            negctl_seen += @intFromBool(r.negctl_differs);
++            if (r0) std.debug.print("{s}: {d} prompt tokens; {d} arms differ from the 2048-row arm; negative control {s}\n", .{ t.name, t.ids.len, r.bad, if (r.negctl_differs) "DIFFERS (as it must)" else "EQUAL (harness blind: FAIL)" });
++        }
++        const ok = bad == 0 and negctl_seen == list.items.len;
++        if (r0) std.debug.print("passes: {s} ({d} differing arms, negative control seen in {d}/{d} texts)\n", .{ if (ok) "PASS" else "FAIL", bad, negctl_seen, list.items.len });
++        return if (ok) 0 else 1;
++    }
+     if (!graphs) {
+         e.graphs.settings.on = false;
+         var json: std.ArrayList(u8) = .empty;
+@@ -152,3 +170,88 @@ fn graphCase(e: *ink.engine.Engine, a: std.mem.Allocator, texts: []const Text, k
+     }
+     return diff;
+ }
++
++
++const PassesResult = struct { bad: usize, negctl_differs: bool };
++
++/// Prefill `ids` on the bound slot: passes of `rows` (<= prompt_rows), or `fed` last prompt tokens as decode rows.
++/// Returns the next token (the prompt pass's draw, or the last fed row's).
++fn prefillWith(e: *ink.engine.Engine, ids: []const u32, rows: usize, fed: usize) !u32 {
++    e.begin(null);
++    const cut = ids.len - fed;
++    var at: usize = 0;
++    var tok: ?u32 = null;
++    while (at < cut) : (at += rows) tok = try e.prefillChunk(ids[0..cut], at, @min(rows, cut - at));
++    var t = tok.?;
++    for (ids[cut..]) |id| {
++        var o: [1]u32 = undefined;
++        try e.verifyShared(&.{.{ .slot = e.slot, .ids = &.{id}, .out = &o }}, false);
++        t = o[0];
++    }
++    return t;
++}
++
++/// `n` decode rows on the bound slot fed `feed` (teacher forcing), each row's logits appended to `out`.
++fn decodeLogits(e: *ink.engine.Engine, a: std.mem.Allocator, first: u32, feed: []const u32, n: usize, out: *std.ArrayList(u8), toks: ?[]u32) !void {
++    const nv = e.w.share.vocab.len();
++    var tok = first;
++    for (0..n) |j| {
++        var o: [1]u32 = undefined;
++        try e.verifyShared(&.{.{ .slot = e.slot, .ids = &.{tok}, .out = &o }}, false);
++        try e.stream.synchronize();
++        const row = try a.alloc(u8, nv * 4);
++        try e.bd.logits.download(0, row);
++        try out.appendSlice(a, row);
++        if (toks) |ts| ts[j] = o[0];
++        tok = if (feed.len > j) feed[j] else o[0];
++    }
++}
++
++/// The passes check for one text: reference = one pass of prompt_rows on slot 0; arms on slots 1..
++fn passesText(e: *ink.engine.Engine, a: std.mem.Allocator, ids: []const u32, n: usize) !PassesResult {
++    const sizes = [_]usize{ 1024, 511, 300, 128, 127, 64, 63, 32, 31, 16, 15, 7, 1 };
++    try e.bind(0);
++    const first = try prefillWith(e, ids, ink.engine.prompt_rows, 0);
++    const greedy_toks = try a.alloc(u32, n);
++    var ref: std.ArrayList(u8) = .empty;
++    try decodeLogits(e, a, first, &.{}, n, &ref, greedy_toks);
++    // the reference's tokens fed to every arm: arm row j sees the same inputs as reference row j
++    const feed = greedy_toks[0 .. n - 1];
++    var bad: usize = 0;
++    var slot: u32 = 1;
++    for (sizes) |sz| {
++        if (sz >= ids.len) continue;
++        try e.bind(slot);
++        slot += 1;
++        const f = try prefillWith(e, ids, sz, 0);
++        var got: std.ArrayList(u8) = .empty;
++        try decodeLogits(e, a, f, feed, n, &got, null);
++        const same = std.mem.eql(u8, ref.items, got.items) and f == first;
++        if (!same) bad += 1;
++        std.debug.print("  pass {d} rows: {s} (first token {d} vs {d})\n", .{ sz, if (same) "EQUAL" else "DIFFERS", f, first });
++    }
++    // prompt vs decode: the last 8 prompt tokens as decode rows
++    {
++        try e.bind(slot);
++        slot += 1;
++        const f = try prefillWith(e, ids, ink.engine.prompt_rows, @min(8, ids.len - 1));
++        var got: std.ArrayList(u8) = .empty;
++        try decodeLogits(e, a, f, feed, n, &got, null);
++        const same = std.mem.eql(u8, ref.items, got.items) and f == first;
++        if (!same) bad += 1;
++        std.debug.print("  last 8 prompt rows as decode rows: {s} (first token {d} vs {d})\n", .{ if (same) "EQUAL" else "DIFFERS", f, first });
++    }
++    // negative control: one prompt token changed must change the logits
++    var neg = false;
++    {
++        try e.bind(slot);
++        const alt = try a.dupe(u32, ids);
++        alt[alt.len / 2] = if (alt[alt.len / 2] == 220) 221 else 220;
++        const f = try prefillWith(e, alt, ink.engine.prompt_rows, 0);
++        var got: std.ArrayList(u8) = .empty;
++        try decodeLogits(e, a, f, feed, n, &got, null);
++        neg = !std.mem.eql(u8, ref.items, got.items);
++        std.debug.print("  negative control (token {d} changed): {s}\n", .{ alt.len / 2, if (neg) "DIFFERS" else "EQUAL" });
++    }
++    return .{ .bad = bad, .negctl_differs = neg };
++}

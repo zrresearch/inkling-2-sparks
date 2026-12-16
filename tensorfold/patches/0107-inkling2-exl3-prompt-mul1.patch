@@ -1,0 +1,290 @@
+From 95a6b10dabaaf9f1c85fde0e1d81365792259d51 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:59:53 -0700
+Subject: [PATCH 107/108] 0107 inkling2: TF_INKLING2_EXL3_PROMPT_MUL1 (default
+ 0): the 64-member tiled prompt kernels on mul1 packs
+
+exl3_prompt.cuh's decode_tile_p takes the codebook (mcg by default) and the tiles header decodes on its namespace's
+TCB; tf_exl3_prompt_mul1 instantiates the tiles on CB_MUL1, and exl3_experts.cu adds tf_exl3_prompt_gu_capped_k{4,6,8}_mul1
+and tf_exl3_prompt_down_k{4,6,8}_mul1 (the capped gate/up and the down, defined last so the other kernels' SASS
+stays). With the flag, promptable() admits mul1 layers (uniform 2/3/4-bit gate/up and down) from 128 rows; the
+128-member, nb, fused-down and MXFP8 forms stay mcg-only. Screen pending (prefill and row invariance on the cut).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/kernels/cuda/exl3_experts.cu       | 78 ++++++++++++++++++++++++++
+ zig/kernels/cuda/exl3_prompt.cuh       | 25 ++++++++-
+ zig/kernels/cuda/exl3_prompt_tiles.cuh |  2 +-
+ zig/src/families/inkling2/experts.zig  | 29 +++++++---
+ zig/src/platform/environment.zig       |  1 +
+ 5 files changed, 123 insertions(+), 12 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4d04503..ec43c09 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -886,3 +886,81 @@ extern "C" __global__ void tf_exl3_down_combine_nd(const DownArgs a) {
+     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
+ }
+ }  // namespace tf_exl3
++
++// TF_INKLING2_EXL3_PROMPT_MUL1: the capped gate/up and the down above on mul1 packs (exl3_prompt.cuh's
++// tf_exl3_prompt_mul1: the same 64-member tiles, the mul1 codebook's decode). Defined last, so the others' SASS stays.
++namespace tf_exl3_prompt_mul1 {
++// Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).
++template <int K2>
++__device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        float* __restrict__ y, int K, int D, int skip) {
++
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int cb = blockIdx.x, item = blockIdx.y;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    if (e == skip) return;
++    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
++    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[TMT][TNB][4];
++    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++    float* Ed = reinterpret_cast<float*>(smem_raw);
++    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++        if (hf) __syncthreads();
++        tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++            const int p = rows_sh[hf * TPH + i];
++#pragma unroll
++            for (int blk = 0; blk < 2; ++blk) {
++                const int n = cb * 256 + blk * 128 + 4 * lane;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
++                fwht128(v, lane);
++                float* o = y + (size_t)p * D + n;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
++            }
++        }
++    }
++}
++
++// Gate and up of one mcg width (4: 2 bits, 6: 3 bits, 8: 4 bits), the softcapped SwiGLU (act_mode 3), 64-member items.
++template <int K2>
++__device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {
++    const int item = blockIdx.y;
++    if (item >= counts[0]) return;
++    if (items[3 * item] == skip) return;
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    if (xdiv > 1) tgateup<TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
++    else tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
++}
++}  // namespace tf_exl3_prompt_mul1
++
++#define TF_EXL3_PROMPT_MUL1(K2_)                                                                                                   \
++    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_capped_k##K2_##_mul1(const half* __restrict__ Xg,       \
++            const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,                         \
++            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
++            const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, \
++            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {                           \
++        tf_exl3_prompt_mul1::prompt_gu_capped<K2_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv,    \
++                                                   limit, act_mode, skip, gate_cap, up_cap);                                       \
++    }                                                                                                                              \
++    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k##K2_##_mul1(const half* __restrict__ Xd,            \
++            const uint64_t* __restrict__ Td, const int* __restrict__ items, const int* __restrict__ counts,                        \
++            const int* __restrict__ members, const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip) {      \
++        tf_exl3_prompt_mul1::prompt_down<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);                               \
++    }
++TF_EXL3_PROMPT_MUL1(4)
++TF_EXL3_PROMPT_MUL1(6)
++TF_EXL3_PROMPT_MUL1(8)
++#undef TF_EXL3_PROMPT_MUL1
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index e942224..ba760ab 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -4,14 +4,15 @@
+ #include "common/qmm_frag.cuh"
+ namespace tf_exl3_prompt {
+ using namespace tf_exl3;
+-// One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits, 4: 2 bits) from shared memory into this lane's B fragments.
+-template <int K2>
++// One tile of K2 half-bits a value (8: 4 bits, 6: 3 bits, 4: 2 bits) from shared memory into this lane's B fragments,
++// on codebook CB (mcg by default; tf_exl3_prompt_mul1 instantiates the tiles on mul1).
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+     uint32_t w[lane_words<K2>()];
+     int word, offset;
+     lane_start<K2>(lane, word, offset);
+     for (int i = 0; i < lane_words<K2>(); ++i) w[i] = tile[(word + i) % tile_words<K2>()];
+-    decode_lane<K2, CB_MCG>(w, lane, b0, b1);
++    decode_lane<K2, CB>(w, lane, b0, b1);
+ }
+ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+     tf_common::cp16z(dst, src, valid);
+@@ -23,6 +24,7 @@ using qmm_frag::ldmatrix4;
+ namespace tf_exl3_prompt {
+ 
+ constexpr int TPM = 64, TNW = 8;
++constexpr int TCB = CB_MCG;
+ #include "exl3_prompt_tiles.cuh"
+ 
+ }  // namespace tf_exl3_prompt
+@@ -40,6 +42,23 @@ using tf_exl3_prompt::decode_tile_p;
+ using tf_exl3_prompt::ldmatrix4;
+ 
+ constexpr int TPM = 128, TNW = 16;
++constexpr int TCB = CB_MCG;
+ #include "exl3_prompt_tiles.cuh"
+ 
+ }  // namespace tf_exl3_prompt128
++
++// TF_INKLING2_EXL3_PROMPT_MUL1: the 64-member tiled prompt kernels on mul1 packs (exllamav3 1.x), the same tiles with
++// the mul1 codebook's decode; kernels in exl3_experts.cu (tf_exl3_prompt_*_mul1).
++namespace tf_exl3_prompt_mul1 {
++using namespace tf_exl3;
++using tf_exl3_prompt::cp_async16;
++using tf_exl3_prompt::cp_commit;
++using tf_exl3_prompt::cp_wait;
++using tf_exl3_prompt::decode_tile_p;
++using tf_exl3_prompt::ldmatrix4;
++
++constexpr int TPM = 64, TNW = 8;
++constexpr int TCB = CB_MUL1;
++#include "exl3_prompt_tiles.cuh"
++
++}  // namespace tf_exl3_prompt_mul1
+diff --git a/zig/kernels/cuda/exl3_prompt_tiles.cuh b/zig/kernels/cuda/exl3_prompt_tiles.cuh
+index cd4137d..20735ff 100644
+--- a/zig/kernels/cuda/exl3_prompt_tiles.cuh
++++ b/zig/kernels/cuda/exl3_prompt_tiles.cuh
+@@ -82,7 +82,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+ #pragma unroll
+             for (int i = 0; i < TMT; ++i) {
+                 uint32_t b0[2], b1[2];
+-                decode_tile_p<K2>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
++                decode_tile_p<K2, TCB>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
+                 a[i][0] = b0[0]; a[i][1] = b1[0]; a[i][2] = b0[1]; a[i][3] = b1[1];
+             }
+ #pragma unroll
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index f3e4ae9..cea2961 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -43,6 +43,7 @@ const Fast = struct {
+     dn_fuse: ?[3]cuda.Function = null, // TF_INKLING2_DOWN_FUSE: dn with tf_exl3_slots_combine in its epilogue
+     nb: ?Nb = null, // TF_INKLING2_PROMPT_NB: the 64-member kernels with the item's 16-member blocks fixed at compile time
+     combine_nd: ?cuda.Function = null, // TF_INKLING2_EXL3_NO_SLOT_ROWS: tf_exl3_down_combine_nd (no dead slot-row stores)
++    mul1: ?Mul1 = null, // TF_INKLING2_EXL3_PROMPT_MUL1: the capped gate/up and the down on the mul1 codebook
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
+@@ -58,6 +59,10 @@ const Fast = struct {
+             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
+             .dn_fuse = if (try fuseFromEnv()) .{ try m.function("tf_exl3_prompt_down_k4_fuse"), try m.function("tf_exl3_prompt_down_k6_fuse"), try m.function("tf_exl3_prompt_down_fuse") } else null,
+             .combine_nd = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_NO_SLOT_ROWS", true)) try m.function("tf_exl3_down_combine_nd") else null,
++            .mul1 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MUL1", false)) .{
++                .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4_mul1"), try m.function("tf_exl3_prompt_gu_capped_k6_mul1"), try m.function("tf_exl3_prompt_gu_capped_k8_mul1") },
++                .dn = .{ try m.function("tf_exl3_prompt_down_k4_mul1"), try m.function("tf_exl3_prompt_down_k6_mul1"), try m.function("tf_exl3_prompt_down_k8_mul1") },
++            } else null,
+             .nb = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{
+                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4"), try m.function("tf_exl3_prompt_gu_capped_nb_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+                 .dn = .{ try m.function("tf_exl3_prompt_down_nb_k4"), try m.function("tf_exl3_prompt_down_nb_k6"), try m.function("tf_exl3_prompt_down_nb") },
+@@ -67,6 +72,9 @@ const Fast = struct {
+     }
+ };
+ 
++/// The 64-member prompt kernels on the mul1 codebook at k2 4, 6, 8 (no 128-member, nb, fused-down or MXFP8 forms).
++const Mul1 = struct { gu: [3]cuda.Function, dn: [3]cuda.Function };
++
+ /// The 128-member prompt kernels at k2 4, 6, 8 and their dynamic shared bytes (the image's tf_exl3_prompt128_smem),
+ /// opted in at load.
+ const Wide = struct {
+@@ -105,9 +113,12 @@ fn promptWidth(k2: u32) ?usize {
+     };
+ }
+ 
++/// TF_INKLING2_EXL3_PROMPT_MUL1 (default 0): mul1 layers take the tiled prompt kernels too (Kernels.load sets it).
++pub var prompt_mul1: bool = false;
++
+ /// Whether a layer's call of `rows` rows takes the tiled prompt kernels.
+ pub fn promptable(l: ex.Layer, rows: usize) bool {
+-    return rows >= prompt_from and l.codebook == .mcg and l.gu_stride == 0 and promptWidth(l.uniform_k2_gu) != null and
++    return rows >= prompt_from and (l.codebook == .mcg or (l.codebook == .mul1 and prompt_mul1)) and l.gu_stride == 0 and promptWidth(l.uniform_k2_gu) != null and
+         promptWidth(l.uniform_k2_d) != null and l.dims % 256 == 0 and l.width % 128 == 0;
+ }
+ 
+@@ -144,6 +155,7 @@ pub const Kernels = struct {
+         var mod = try cuda.Module.load(d, cuda.kernels.experts);
+         errdefer mod.unload();
+         const fast = if (try fastFromEnv()) try Fast.resolve(main.mod) else null;
++        prompt_mul1 = if (fast) |f| f.mul1 != null else false;
+         const mxfp8: ?Mxfp8 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MXFP8", true) and try d.currentCapability() >= 120) blk: {
+             var mm = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_mxfp8);
+             errdefer mm.unload();
+@@ -305,7 +317,7 @@ pub const Combine = struct {
+ /// caller combines row chunks while it exchanges the ones before); any other call runs whole and returns null.
+ pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !?Combine {
+     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
+-    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0 and l.experts >= 1 and l.experts <= 512 and l.codebook == .mcg and l.gu_stride == 0 and bits.lo >= 2 and bits.hi <= 16 and bits.lo <= bits.hi) {
++    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0 and l.experts >= 1 and l.experts <= 512 and l.gu_stride == 0 and bits.lo >= 2 and bits.hi <= 16 and bits.lo <= bits.hi) {
+         var c = l;
+         c.act_mode = 3;
+         c.caps = .{ caps.gate, caps.up };
+@@ -383,7 +395,8 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     const slots = sc.slots;
+     const pairs = rows * slots;
+     const count = l.experts + 1; // standard mode's skip id, as core's runWith routes
+-    const wide: ?Wide = if (rows >= prompt128_from) f.wide else null;
++    const on_mul1 = l.codebook == .mul1; // TF_INKLING2_EXL3_PROMPT_MUL1: the plain 64-member kernels only
++    const wide: ?Wide = if (rows >= prompt128_from and !on_mul1) f.wide else null;
+     const tile: usize = if (wide != null) prompt128_tile else prompt_tile;
+     const items = grouped.maxItems(pairs, count, tile);
+     if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts; // the plan holds 16-member items' worth
+@@ -394,11 +407,11 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     const shared = f.rot_rows != null and l.shared_gu_in and wide == null;
+     const kg = promptWidth(l.uniform_k2_gu).?;
+     const kd = promptWidth(l.uniform_k2_d).?;
+-    const gu_f = if (wide) |w| w.gu[kg] else if (f.nb) |nb| nb.gu[kg] else f.gu[kg];
+-    const dn_f = if (wide) |w| w.dn[kd] else if (f.nb) |nb| nb.dn[kd] else f.dn[kd];
++    const gu_f = if (on_mul1) f.mul1.?.gu[kg] else if (wide) |w| w.gu[kg] else if (f.nb) |nb| nb.gu[kg] else f.gu[kg];
++    const dn_f = if (on_mul1) f.mul1.?.dn[kd] else if (wide) |w| w.dn[kd] else if (f.nb) |nb| nb.dn[kd] else f.dn[kd];
+     const threads: u32 = if (wide != null) 512 else 256;
+-    const can_dn_fuse = f.dn_fuse != null and combine and wide == null and slots == 8 and l.dims % 256 == 0;
+-    const use_mx_gu = e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
++    const can_dn_fuse = f.dn_fuse != null and combine and wide == null and slots == 8 and l.dims % 256 == 0 and !on_mul1;
++    const use_mx_gu = e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1) and !on_mul1;
+     const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1 or kd == 2) and l.width / 128 <= 16;
+     const fused_rot_q = use_mx_gu and l.dims <= 4608;
+     if (!fused_rot_q) {
+@@ -440,7 +453,7 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     } else {
+         try goShared(gu_f, s, .{ l.width / 128, items, 1 }, threads, if (wide) |w| w.smem[kg] else 0, .{ sc.xg, if (shared) sc.xg else sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), @as(i32, if (shared) @intCast(slots) else 1), l.limit, l.act_mode, int(l.experts), l.caps[0], l.caps[1] });
+     }
+-    if (f.dn_fuse) |fz| if (combine and wide == null and slots == 8 and l.dims % 256 == 0) {
++    if (f.dn_fuse) |fz| if (combine and wide == null and slots == 8 and l.dims % 256 == 0 and !on_mul1) {
+         // TF_INKLING2_DOWN_FUSE: zeroed counters past xd, then the down with the combine in its epilogue
+         const cbs = l.dims / 256;
+         const cnt = sc.xd + align256(pairs * l.width * 2);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 2f6a9c4..7b357e7 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -222,6 +222,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_R_WHOLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: an EXL3 wr_du whose rank columns are off the 128-column cut, as at TP=4, is held whole and the rank's columns copied out of its output, the same bits as one rank; unset or blank is 1: it acts only where the cut is off 128 columns, which would otherwise refuse the pack)" },
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows (planned per row count), so a row's bits do not depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on; GB10 cut: prefill +6..9%, decode +1..16%), else 1)" },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mul1 expert calls of 128 rows or more take the 64-member tiled prompt kernels on the mul1 codebook, tf_exl3_prompt_*_mul1; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 0: on GB10 the 16-member items are faster, prefill +66% on a 6-layer cut and +37..40% on the full model at TP=4 (8K 648 -> 885, 32K 633 -> 887 tok/s), decode and NLL bits unchanged)" },
+     .{ .name = "TF_INKLING2_ATTN_FOLD_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: global attention folds its key chunks in order for every call, decode and prompt alike; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 1)" },
+-- 
+2.53.0
+

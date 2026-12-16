@@ -1,0 +1,170 @@
+From 47264f77429af1681d0336790a9a193cf5273825 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:24:42 -0700
+Subject: [PATCH] 0112 inkling2: row-switch defaults and the settings word as
+ host-tested functions (Codex on 0106)
+
+row_defaults.zig: rowDefault (PROMPT_DENSE, MIX_PRE: off on mul1), int4Default/int4Override (FA2_SLIDING,
+PROMPT4_FP8: off on mul1 with int4 KV, re-read after the pack and KV are known) and word() (the ranks' settings word);
+Weights.rowSwitch, Engine.init and Engine.settingsWord call them. Host tests: the matrix mul1 x int4 x unset/blank/0/1
+for all four switches through the registry's own parser (an explicit value wins), and each settings bit, the protocol
+and the pass rows distinct. Negative control: rowDefault inverted fails the matrix test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig       | 12 ++--
+ zig/src/families/inkling2/host_test.zig    |  1 +
+ zig/src/families/inkling2/pack_weights.zig |  2 +-
+ zig/src/families/inkling2/row_defaults.zig | 74 ++++++++++++++++++++++
+ 4 files changed, 81 insertions(+), 8 deletions(-)
+ create mode 100644 zig/src/families/inkling2/row_defaults.zig
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index f88342a..1b429be 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -14,6 +14,7 @@ const pictures = @import("pictures.zig");
+ const modelopt = @import("modelopt.zig");
+ const logprob = @import("lanes").logprob;
+ const prompt_score = @import("prompt_score.zig");
++const row_defaults = @import("row_defaults.zig");
+ 
+ /// Rows a prompt chunk holds (the prompt cache's mark grid) and a stream's window at most: the pending row and
+ /// seven drafts (DSpark's block_size).
+@@ -150,12 +151,12 @@ pub const Engine = struct {
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+         errdefer e.w.deinit();
+         e.m.ops.pre_on = try e.w.rowSwitch("TF_INKLING2_MIX_PRE"); // Modules.load ran before the checkpoint was known
+-        if (e.w.mul1 and o.kv4) {
++        if (row_defaults.int4Override(e.w.mul1, o.kv4)) {
+             // int4 KV on mul1: the attention prompt kernels' row-count plans off unless set (a resumed prompt then equals a
+             // fresh one, as native.snap_cut_invariant declares); Kernels.load read them before the pack and KV were known
+             const env4 = @import("sys").environment;
+-            e.m.attn.fa2_sliding = try env4.read(bool, "TF_INKLING2_FA2_SLIDING", false);
+-            e.m.attn.prompt4_fp8 = try env4.read(bool, "TF_INKLING2_PROMPT4_FP8", false);
++            e.m.attn.fa2_sliding = try env4.read(bool, "TF_INKLING2_FA2_SLIDING", row_defaults.int4Default(e.w.mul1, o.kv4));
++            e.m.attn.prompt4_fp8 = try env4.read(bool, "TF_INKLING2_PROMPT4_FP8", row_defaults.int4Default(e.w.mul1, o.kv4));
+         }
+         const lp = e.m.launches;
+         const mib = 1 << 20;
+@@ -558,10 +559,7 @@ pub const Engine = struct {
+             .local => false,
+             .nccl => |x| x.ordered,
+         };
+-        return @as(u64, @intFromBool(e.m.prompt != null)) | @as(u64, @intFromBool(e.m.ops.pre_on)) << 1 |
+-            @as(u64, @intFromBool(e.m.experts.wide_mul1)) << 2 | @as(u64, @intFromBool(e.m.attn.fa2_sliding)) << 3 |
+-            @as(u64, @intFromBool(e.m.attn.prompt4_fp8)) << 4 | @as(u64, @intFromBool(ordered)) << 5 |
+-            @as(u64, follow_protocol) << 8 | @as(u64, e.pass_rows) << 16;
++        return row_defaults.word(.{ .prompt_dense = e.m.prompt != null, .mix_pre = e.m.ops.pre_on, .experts_wide = e.m.experts.wide_mul1, .fa2_sliding = e.m.attn.fa2_sliding, .prompt4_fp8 = e.m.attn.prompt4_fp8, .ordered = ordered, .protocol = follow_protocol, .pass_rows = e.pass_rows });
+     }
+ 
+     /// Made once at init (Engine.prepareLogprobs), never between a chunk's dispatch and its gathers: a rank that failed
+diff --git a/zig/src/families/inkling2/host_test.zig b/zig/src/families/inkling2/host_test.zig
+index 89cb133..d44eb61 100644
+--- a/zig/src/families/inkling2/host_test.zig
++++ b/zig/src/families/inkling2/host_test.zig
+@@ -10,6 +10,7 @@ test {
+     _ = @import("loop_model_test.zig");
+     _ = @import("prompt.zig");
+     _ = @import("prompt_score.zig");
++    _ = @import("row_defaults.zig");
+     _ = @import("template_test.zig");
+     _ = @import("tokenizer_test.zig");
+ }
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index e4217c5..b1e9b74 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -114,7 +114,7 @@ pub const Weights = struct {
+     /// checkpoints (every row's bits whatever its call's rows, so greedy replies keep their bits when the prompt cache
+     /// resumes) and on elsewhere (the kernels' plan by row count, as before).
+     pub fn rowSwitch(w: *const Weights, name: [:0]const u8) !bool {
+-        return @import("sys").environment.read(bool, name, !w.mul1);
++        return @import("sys").environment.read(bool, name, @import("row_defaults.zig").rowDefault(w.mul1));
+     }
+ 
+     /// The block units a rank's expert columns and head rows are cut in: EXL3 experts take 128-column blocks (core's
+diff --git a/zig/src/families/inkling2/row_defaults.zig b/zig/src/families/inkling2/row_defaults.zig
+new file mode 100644
+index 0000000..28904e5
+--- /dev/null
++++ b/zig/src/families/inkling2/row_defaults.zig
+@@ -0,0 +1,74 @@
++//! The mul1 row-switch defaults and the ranks' settings word, as plain functions (host-tested): Weights.rowSwitch,
++//! Engine.init's int4 overrides and Engine.settingsWord read them.
++const std = @import("std");
++
++/// TF_INKLING2_PROMPT_DENSE and TF_INKLING2_MIX_PRE unset: off on mul1 checkpoints, on elsewhere (0101).
++pub fn rowDefault(mul1: bool) bool {
++    return !mul1;
++}
++
++/// TF_INKLING2_FA2_SLIDING and TF_INKLING2_PROMPT4_FP8 unset: off on mul1 checkpoints with int4 KV, on elsewhere (0106).
++pub fn int4Default(mul1: bool, kv4: bool) bool {
++    return !(mul1 and kv4);
++}
++
++/// Whether Engine.init re-reads the int4 switches after the pack and KV are known (Kernels.load read them with 1).
++pub fn int4Override(mul1: bool, kv4: bool) bool {
++    return mul1 and kv4;
++}
++
++pub const Settings = struct {
++    prompt_dense: bool,
++    mix_pre: bool,
++    experts_wide: bool,
++    fa2_sliding: bool,
++    prompt4_fp8: bool,
++    ordered: bool,
++    protocol: u64,
++    pass_rows: u64,
++};
++
++/// bit 0 PROMPT_DENSE, 1 MIX_PRE, 2 EXPERTS_WIDE, 3 FA2_SLIDING, 4 PROMPT4_FP8, 5 ORDERED_EXCHANGE; bits 8..15 the follow
++/// protocol; bits 16.. the prompt pass rows.
++pub fn word(s: Settings) u64 {
++    return @as(u64, @intFromBool(s.prompt_dense)) | @as(u64, @intFromBool(s.mix_pre)) << 1 |
++        @as(u64, @intFromBool(s.experts_wide)) << 2 | @as(u64, @intFromBool(s.fa2_sliding)) << 3 |
++        @as(u64, @intFromBool(s.prompt4_fp8)) << 4 | @as(u64, @intFromBool(s.ordered)) << 5 |
++        (s.protocol & 0xff) << 8 | s.pass_rows << 16;
++}
++
++test "row and int4 defaults: mul1 x int4 x unset/blank/0/1, an explicit value always wins" {
++    const env = @import("sys").environment;
++    const raws = [_]?[]const u8{ null, "", "0", "1" };
++    for ([_]bool{ false, true }) |mul1| for ([_]bool{ false, true }) |kv4| for (raws) |raw| {
++        const explicit: ?bool = if (raw) |r| (if (r.len == 0) null else r[0] == '1') else null;
++        const row = try env.value(bool, "TF_INKLING2_PROMPT_DENSE", raw, rowDefault(mul1));
++        try std.testing.expectEqual(explicit orelse !mul1, row);
++        const pre = try env.value(bool, "TF_INKLING2_MIX_PRE", raw, rowDefault(mul1));
++        try std.testing.expectEqual(explicit orelse !mul1, pre);
++        // the int4 switches: Kernels.load's default 1 stands unless the override applies
++        const fa2_loaded = try env.value(bool, "TF_INKLING2_FA2_SLIDING", raw, true);
++        const fa2 = if (int4Override(mul1, kv4)) try env.value(bool, "TF_INKLING2_FA2_SLIDING", raw, int4Default(mul1, kv4)) else fa2_loaded;
++        try std.testing.expectEqual(explicit orelse !(mul1 and kv4), fa2);
++        const p4_loaded = try env.value(bool, "TF_INKLING2_PROMPT4_FP8", raw, true);
++        const p4 = if (int4Override(mul1, kv4)) try env.value(bool, "TF_INKLING2_PROMPT4_FP8", raw, int4Default(mul1, kv4)) else p4_loaded;
++        try std.testing.expectEqual(explicit orelse !(mul1 and kv4), p4);
++    };
++}
++
++test "settings word: each switch its own bit, the protocol and pass rows above, distinct words for distinct settings" {
++    const base: Settings = .{ .prompt_dense = false, .mix_pre = false, .experts_wide = false, .fa2_sliding = false, .prompt4_fp8 = false, .ordered = false, .protocol = 2, .pass_rows = 2048 };
++    try std.testing.expectEqual(@as(u64, 2 << 8 | 2048 << 16), word(base));
++    const fields = .{ "prompt_dense", "mix_pre", "experts_wide", "fa2_sliding", "prompt4_fp8", "ordered" };
++    inline for (fields, 0..) |name, bit| {
++        var s = base;
++        @field(s, name) = true;
++        try std.testing.expectEqual(word(base) | (@as(u64, 1) << bit), word(s));
++    }
++    var p = base;
++    p.protocol = 1;
++    try std.testing.expect(word(p) != word(base));
++    p = base;
++    p.pass_rows = 4096;
++    try std.testing.expect(word(p) != word(base));
++}
+-- 
+2.53.0
+

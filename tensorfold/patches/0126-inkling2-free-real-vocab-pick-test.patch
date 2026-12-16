@@ -1,0 +1,186 @@
+From f663d020f0ed97ed3475ee4274ec3752fdd4b14f Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:54:32 -0700
+Subject: [PATCH 1/2] 0126 inkling2: a row is free when its mask allows every
+ real token, padding bits aside; the pick logic gets its own test (Codex
+ sign-off review of 0124-0125)
+
+freeRows required every stored mask word to be all ones, so a grammar mask that allows all 200,058 real ids but leaves
+the padding bits of the last real word (or a padding word) clear kept the bf16 pick: a near tie could change a greedy
+token. freeRows now takes real_vocab and reads only real ids' bits (a mask too short to cover them is never free).
+drawStructuredParts' selection moves into plainRow (which rows take the fp32 pick) and pickOver (draw's reduction over
+the ranks' gathered pairs), unchanged in behavior, so a unit test can check the selected ids: a near tie (10.0 at id 5
+on rank 0, 10.01 at id 30 on rank 1, equal in bf16) picks 30, an exact tie the lower id, a part at batch offset 1 with
+a free and a masked row, a sampled row. No collective or protocol change (follow_protocol stays 4).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig | 72 ++++++++++++++++++++++------
+ zig/src/families/inkling2/lanes.zig  | 42 +++++++++++-----
+ 2 files changed, 87 insertions(+), 27 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index d1d4bb3..6e3a098 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -887,20 +887,8 @@ pub const Engine = struct {
+         for (parts) |p| {
+             e.slot = p.slot;
+             @memcpy(p.out[0..p.ids.len], out_all[row..][0..p.ids.len]);
+-            if (e.seqs[p.slot].sampling == null) for (0..p.ids.len) |k| if (p.bits == 0 or (k < 8 and (p.free >> @intCast(k)) & 1 != 0)) {
+-                const r = row + k;
+-                var best: f32 = -std.math.inf(f32);
+-                var id: u32 = 0;
+-                for (0..sh.world) |q| {
+-                    const at = q * stride;
+-                    const v: f32 = @bitCast(std.mem.readInt(u32, bytes[at + r * 4 ..][0..4], .little));
+-                    const i = std.mem.readInt(u32, bytes[at + rows * 4 + r * 4 ..][0..4], .little);
+-                    if (v > best or (v == best and i < id)) {
+-                        best = v;
+-                        id = i;
+-                    }
+-                }
+-                p.out[k] = id;
++            for (0..p.ids.len) |k| if (plainRow(p, k, e.seqs[p.slot].sampling == null)) {
++                p.out[k] = pickOver(bytes, sh.world, stride, rows, row + k);
+             };
+             row += p.ids.len;
+         }
+@@ -1149,6 +1137,62 @@ test "engine: a pass takes two grid steps unless the cache wants the state betwe
+     try std.testing.expectEqualSlices(usize, &.{ 0, 4096, 8192, 10240 }, starts[0..n]);
+ }
+ 
++/// A structured verify's row that takes the plain greedy pick: a greedy part's row with no mask, or whose mask allows
++/// every real token (Part.free) (0122, 0124; 0126 names it for its test).
++fn plainRow(p: Part, k: usize, greedy: bool) bool {
++    return greedy and (p.bits == 0 or (k < 8 and (p.free >> @intCast(k)) & 1 != 0));
++}
++
++/// Row `r`'s pick over the ranks' gathered fp32 (value, id) pairs (`world` blocks of `stride` bytes: `rows` values,
++/// then `rows` ids): the highest value, the lowest id on a tie (draw's reduction) (0126 names it for its test).
++fn pickOver(bytes: []const u8, world: usize, stride: usize, rows: usize, r: usize) u32 {
++    var best: f32 = -std.math.inf(f32);
++    var id: u32 = 0;
++    for (0..world) |q| {
++        const at = q * stride;
++        const v: f32 = @bitCast(std.mem.readInt(u32, bytes[at + r * 4 ..][0..4], .little));
++        const i = std.mem.readInt(u32, bytes[at + rows * 4 + r * 4 ..][0..4], .little);
++        if (v > best or (v == best and i < id)) {
++            best = v;
++            id = i;
++        }
++    }
++    return id;
++}
++
++test "structured verify: a free or unmasked greedy row takes the fp32 pick of a near tie the bf16 row would lose (0126)" {
++    // two ranks, a batch of 3 rows: part A (1 row, masked) at row 0, part B (2 rows) at batch offset 1; on row 2 rank 0's
++    // best is 10.0 at id 5 and rank 1's 10.01 at id 30 (both 10.0 in bf16, where id 5 wins): the fp32 pick is 30
++    const rows = 3;
++    const stride = pickStride(rows);
++    var bytes: [2 * pickStride(rows)]u8 = @splat(0);
++    const put = struct {
++        fn f(b: []u8, at: usize, n: usize, r: usize, v: f32, i: u32) void {
++            std.mem.writeInt(u32, b[at + r * 4 ..][0..4], @bitCast(v), .little);
++            std.mem.writeInt(u32, b[at + n * 4 + r * 4 ..][0..4], i, .little);
++        }
++    }.f;
++    for (0..rows) |r| {
++        put(&bytes, 0, rows, r, 1.0, 7);
++        put(&bytes, stride, rows, r, 0.5, 100_000);
++    }
++    put(&bytes, 0, rows, 2, 10.0, 5);
++    put(&bytes, stride, rows, 2, 10.01, 30);
++    try std.testing.expectEqual(@as(u32, 30), pickOver(&bytes, 2, stride, rows, 2));
++    // an exact tie across ranks: the lower id
++    put(&bytes, stride, rows, 2, 10.0, 3);
++    try std.testing.expectEqual(@as(u32, 3), pickOver(&bytes, 2, stride, rows, 2));
++    const ids = [_]u32{ 1, 2 };
++    var o: [2]u32 = undefined;
++    // part B masked (bits != 0) with row 1 free (before the activation) and row 0 not: row 1 plain, row 0 masked
++    const b_part: Part = .{ .slot = 1, .ids = &ids, .out = &o, .bits = 0x1000, .mask_words = 6253, .free = 0b10 };
++    try std.testing.expect(!plainRow(b_part, 0, true));
++    try std.testing.expect(plainRow(b_part, 1, true));
++    try std.testing.expect(!plainRow(b_part, 1, false)); // a sampled row keeps the masked draw
++    const plain_part: Part = .{ .slot = 2, .ids = &ids, .out = &o };
++    try std.testing.expect(plainRow(plain_part, 0, true) and plainRow(plain_part, 1, true));
++}
++
+ /// A rank's greedy picks of `rows` rows (fp32 values, then i32 ids) padded to 16 bytes: the RoCE gather takes them.
+ fn pickStride(rows: usize) usize {
+     return std.mem.alignForward(usize, rows * 8, 16);
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 48ff43f..d777491 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -53,15 +53,22 @@ pub const Lanes = struct {
+         self.x.deinit();
+     }
+ 
+-    /// Rows (bit r = row r, up to 8) whose grammar mask allows every token: all words set (0124).
+-    fn freeRows(masks: []const u32, rows: usize) u8 {
++    /// Rows (bit r = row r, up to 8) whose grammar mask allows every REAL token (ids below `real`; padding bits are not
++    /// read, so a mask that clears them still counts) (0124, 0126).
++    fn freeRows(masks: []const u32, rows: usize, real: usize) u8 {
+         if (masks.len == 0 or rows == 0 or masks.len % rows != 0) return 0;
+         const words = masks.len / rows;
++        const full = real / 32;
++        const tail: u5 = @intCast(real % 32);
++        if (full + @intFromBool(tail != 0) > words) return 0; // too short to cover the real ids: never free
+         var free: u8 = 0;
+         for (0..@min(rows, 8)) |r| {
+-            for (masks[r * words ..][0..words]) |w| {
+-                if (w != std.math.maxInt(u32)) break;
+-            } else free |= @as(u8, 1) << @intCast(r);
++            const m = masks[r * words ..][0..words];
++            const whole = for (m[0..full]) |w| {
++                if (w != std.math.maxInt(u32)) break false;
++            } else true;
++            const low: u32 = if (tail == 0) 0 else (@as(u32, 1) << tail) - 1;
++            if (whole and (tail == 0 or m[full] & low == low)) free |= @as(u8, 1) << @intCast(r);
+         }
+         return free;
+     }
+@@ -407,7 +414,7 @@ pub const Lanes = struct {
+             for (w.positions, 0..) |p, r| if (p != pos + 1 + r) return error.PositionMismatch;
+             ids[k][0] = w.pending;
+             @memcpy(ids[k][1..rows], w.tokens);
+-            parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows], .bits = placed.dev, .mask_words = placed.words, .free = freeRows(w.masks, rows) };
++            parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows], .bits = placed.dev, .mask_words = placed.words, .free = freeRows(w.masks, rows, self.x.e.c.real_vocab) };
+             row_off += rows;
+         }
+         var want_k: ?u8 = null; // the most alternatives a window's stream asks for (rows are cut to each stream's)
+@@ -573,13 +580,22 @@ const costs = struct {
+     }
+ };
+ 
+-test "freeRows: a window that crosses the grammar's activation frees its rows before it, not the masked ones (0124)" {
++test "freeRows: a window that crosses the grammar's activation frees its rows before it, not the masked ones (0124, 0126)" {
+     const all = std.math.maxInt(u32);
+-    // three rows of two words: row 0 before the activation (every token), rows 1 and 2 masked (as grammar.zig's
++    // three rows of two words, 64 real ids: row 0 before the activation (every token), rows 1 and 2 masked (as grammar.zig's
+     // "rows before it are unconstrained" window)
+-    try std.testing.expectEqual(@as(u8, 0b001), Lanes.freeRows(&.{ all, all, 1 << 5, 0, 1 << 2, 0 }, 3));
+-    try std.testing.expectEqual(@as(u8, 0), Lanes.freeRows(&.{}, 3));
+-    try std.testing.expectEqual(@as(u8, 0b11), Lanes.freeRows(&.{ all, all }, 2));
+-    // one bit missing anywhere in a row keeps it masked
+-    try std.testing.expectEqual(@as(u8, 0b10), Lanes.freeRows(&.{ all, all - 1, all, all }, 2));
++    try std.testing.expectEqual(@as(u8, 0b001), Lanes.freeRows(&.{ all, all, 1 << 5, 0, 1 << 2, 0 }, 3, 64));
++    try std.testing.expectEqual(@as(u8, 0), Lanes.freeRows(&.{}, 3, 64));
++    try std.testing.expectEqual(@as(u8, 0b11), Lanes.freeRows(&.{ all, all }, 2, 32));
++    // one missing real bit keeps a row masked
++    try std.testing.expectEqual(@as(u8, 0b10), Lanes.freeRows(&.{ all, all - 1, all, all }, 2, 64));
++    // 0126: Inkling's 200,058 real ids end 26 bits into word 6251; a mask that allows them all with its padding bits
++    // clear is free, one missing real bit in the last word is not
++    const real = 200_058;
++    var m: [2 * 6253]u32 = undefined;
++    @memset(&m, all);
++    m[6251] = 0x03ff_ffff; // row 0: padding of the last real word clear
++    m[6252] = 0; // row 0: a whole padding word clear
++    m[6253 + 6251] = 0x01ff_ffff; // row 1: real id 200,057 (bit 25 of word 6251) not allowed
++    try std.testing.expectEqual(@as(u8, 0b01), Lanes.freeRows(&m, 2, real));
+ }
+-- 
+2.53.0
+

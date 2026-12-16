@@ -1,0 +1,150 @@
+From cafc19e332e836fbcb4a1fd16972824a07e59394 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:29:40 -0700
+Subject: [PATCH] 0118 inkling2 + lanes (Codex on 0115-0117): logprob rows
+ under DSpark, drafts need a drafter, vtable test
+
+- native/cuda_drafted.zig: a family declaring drafted_first_rows (inkling2) turns the wrapper's first_rows on when its
+  target fills first_row, so first-token and verify-window logprob rows (chat logprobs, tp_lp_check) work with DSpark
+  drafts on CUDA, as Metal Inkling and flint already do; before, the server offered logprobs=false with a drafter.
+- inkling2 Options.drafter_given (cuda.zig sets it from --drafter): Engine.init's drafts = --drafts and a drafter, so
+  a TP=4 launch without a drafter keeps the 0116 default (tiled kernels) even without --no-drafts.
+- core/lanes: vtableFor pub; host test (test-lanes-drafted-host) that each prompt_rows twin keeps first_row,
+  cancel_prefill, prefill_step, proposals and the entry points of its plain table; negative control (a swapped index)
+  fails it.
+- environment.zig: "without drafts" spelled out (no --drafter, or --no-drafts).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ build.zig                                |  2 ++
+ zig/src/core/lanes/drafted.zig           |  2 +-
+ zig/src/core/lanes/drafted_rows_test.zig | 17 +++++++++++++++++
+ zig/src/families/inkling2/native.zig     |  6 +++++-
+ zig/src/native/cuda.zig                  |  1 +
+ zig/src/native/cuda_drafted.zig          |  2 ++
+ zig/src/platform/environment.zig         |  2 +-
+ 7 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/build.zig b/build.zig
+index 42e1cb2..c192668 100644
+--- a/build.zig
++++ b/build.zig
+@@ -57,6 +57,8 @@ fn poolChecks(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.B
+     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pool })).step);
+     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = checks })).step);
+     test_step.dependOn(step);
++    // the drafter wrapper's vtable choice alone, without a GPU (0118)
++    b.step("test-lanes-drafted-host", "The drafter wrapper's vtables: prompt_rows twins keep every other choice").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"drafted vtables:"} })).step);
+ }
+ 
+ pub fn build(b: *std.Build) void {
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index bb3637f..4f72a24 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -95,7 +95,7 @@ pub const Drafted = struct {
+         break :blk tables;
+     };
+ 
+-    fn vtableFor(planned: bool, steps: bool, cancels: bool, rows: bool, prompt_rows: bool) *const be.Backend.VTable {
++    pub fn vtableFor(planned: bool, steps: bool, cancels: bool, rows: bool, prompt_rows: bool) *const be.Backend.VTable {
+         if (prompt_rows) {
+             const i: usize = if (rows) 8 + @as(usize, @intFromBool(cancels)) * 4 + @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned) else if (cancels) 4 + @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned) else @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned);
+             return &prompt_row_tables[i];
+diff --git a/zig/src/core/lanes/drafted_rows_test.zig b/zig/src/core/lanes/drafted_rows_test.zig
+index a5214e5..9341eb3 100644
+--- a/zig/src/core/lanes/drafted_rows_test.zig
++++ b/zig/src/core/lanes/drafted_rows_test.zig
+@@ -76,3 +76,20 @@ test "drafted rounds give the rows of one-token rounds, greedy and sampled" {
+         }
+     }
+ }
++
++test "drafted vtables: prompt_rows twins keep every other choice (0115, 0118)" {
++    for ([_]bool{ false, true }) |planned| for ([_]bool{ false, true }) |steps| for ([_]bool{ false, true }) |cancels| for ([_]bool{ false, true }) |rows| {
++        const plain = Drafted.vtableFor(planned, steps, cancels, rows, false);
++        const twin = Drafted.vtableFor(planned, steps, cancels, rows, true);
++        try std.testing.expect(!plain.prompt_rows and twin.prompt_rows);
++        try std.testing.expectEqual(rows, twin.first_row != null);
++        try std.testing.expectEqual(cancels, twin.cancel_prefill != null);
++        try std.testing.expectEqual(steps, twin.prefill_step != null);
++        try std.testing.expectEqual(plain.first_row != null, twin.first_row != null);
++        try std.testing.expectEqual(plain.cancel_prefill != null, twin.cancel_prefill != null);
++        try std.testing.expectEqual(plain.prefill_step != null, twin.prefill_step != null);
++        try std.testing.expectEqual(planned, twin.clear_proposals != null);
++        try std.testing.expectEqual(plain.clear_proposals != null, twin.clear_proposals != null);
++        try std.testing.expect(plain.verify == twin.verify and plain.prefill == twin.prefill and plain.draft == twin.draft);
++    };
++}
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index c5b0466..1c844f2 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -29,12 +29,16 @@ pub const window_rows: u32 = engine.window_rows;
+ pub const explains_open = true;
+ /// --drafter: the checkpoint folder (its mtp.safetensors, DSpark) or the .safetensors file itself; rank 0 runs it.
+ pub const takes_drafter = true;
++/// The DSpark wrapper offers the target's logprob rows (first token, verify windows): the target fills them (0093) and
++/// every rank joins their gathers (follow flags), so chat logprobs and tp_lp checks work with drafts on (0118).
++pub const drafted_first_rows = true;
+ 
+ /// The server's reading of this rank's room after its load (the budget streams are admitted by); null if unreadable.
+ pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
+ pub const Options = struct {
+     context: usize,
+     drafts: bool,
++    drafter_given: bool = false, // --drafter named a drafter (cuda.zig sets it): drafts run only with one (0118)
+     segments: usize = 1,
+     slide: bool = false,
+     room: ?Room = null,
+@@ -149,7 +153,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     var content: ?*core.checkpoint_identity.Content = try startIdentity(gpa, io, dir);
+     errdefer if (content) |x| x.abandon();
+     const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
+-    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{ .capacity = cap, .vision = lim, .sms = sms, .kv8 = o.kv8, .kv4 = o.kv4, .drafts = o.drafts });
++    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{ .capacity = cap, .vision = lim, .sms = sms, .kv8 = o.kv8, .kv4 = o.kv4, .drafts = o.drafts and o.drafter_given });
+     errdefer own.e.deinit();
+     own.link = try follow.Link.init(gpa, ctx.d, &own.lib.?, own.comm, own.e.stream, @max(cap, engine.prompt_rows));
+     errdefer own.link.?.deinit();
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 5289647..9614123 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -287,6 +287,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     var probe: Probe = .{ .a = a, .io = io, .ctx = &g.ctx, .held = held0, .weights = weights, .problem = problem };
+     var opts: F.Options = .{ .context = @intCast(window), .drafts = o.drafts, .segments = segments, .slide = o.slide };
+     if (!family_options.set(F, o, &opts, problem)) return null;
++    if (@hasField(F.Options, "drafter_given")) opts.drafter_given = o.drafter != null; // inkling2: drafts need --drafter (0118)
+     if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &probe, .read = Probe.read };
+     if (weights > before.room(held0)) {
+         problem.* = try std.fmt.allocPrint(a, "the checkpoint's {d:.1} GiB of weights do not fit the {d:.1} GiB the CUDA memory budget grants ({d:.1} GiB free less a {d:.1} GiB reserve{s}); free device memory or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB", .{ toGib(weights), toGib(before.room(held0)), toGib(before.free), toGib(before.reserve), if (before.limit != null) ", under TENSORFOLD_CUDA_MEMORY_LIMIT_GB" else "" });
+diff --git a/zig/src/native/cuda_drafted.zig b/zig/src/native/cuda_drafted.zig
+index 4919af8..c002a32 100644
+--- a/zig/src/native/cuda_drafted.zig
++++ b/zig/src/native/cuda_drafted.zig
+@@ -91,6 +91,8 @@ pub fn wrap(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, loaded:
+         return null;
+     };
+     drafted_initialized = true;
++    // a family whose target fills logprob rows under the wrapper turns them on (Metal Inkling and flint do the same) (0118)
++    if (@hasDecl(F, "drafted_first_rows")) h.drafted.first_rows = F.drafted_first_rows and loaded.backend.vtable.first_row != null;
+     s.source = .{ .kind = opened.drafter.kind, .name = o.drafter_name orelse dir };
+     s.backend = h.drafted.backend();
+     s.facts = h.drafted.facts(loaded.facts);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 30caff8..daf2d18 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -223,7 +223,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ONE_RANK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: admit one rank, for checks on a truncated checkpoint that fits one GPU; the release serves 2 or 4 ranks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PROMPT_DENSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: an EXL3 checkpoint's prompt rows keep the dense decode kernels at every row count, not the cuBLASLt GEMM from 256 rows (planned per row count), so a row's bits do not depend on its call's rows; unset or blank: 0 on mul1 EXL3 checkpoints (exact greedy replies with the prompt cache on; GB10 cut: prefill +6..9%, decode +1..16%), else 1)" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mul1 expert calls of 128 rows or more take the 64-member tiled prompt kernels on the mul1 codebook, tf_exl3_prompt_*_mul1; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank: 1 at four ranks without drafts, else 0, and then, as with an explicit 0, the grouped kernels at every row count unless TF_INKLING2_EXL3_PROMPT_MUL1=1 (0116, 0117; at TP=2 with DSpark the verify windows' 8-row calls cost decode 8-14% for 2.5x prefill, 12-14) (12-13, full cand-4.0 at TP=4, fp8 KV: prefill 8K/32K 814/816 -> 1675/1584 tok/s, decode x1/x4 unchanged, WikiText NLL vs the nf8192 golden +0.548% vs +0.427%, a reorder-scale shift; +0.53 GiB a rank); 0: the 16-member grouped kernels, from 128 rows still the tiled ones if TF_INKLING2_EXL3_PROMPT_MUL1=1)" },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_MUL1_ALL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: as TF_INKLING2_EXL3_PROMPT_MUL1 at every row count, decode rows included, so a row's expert sums do not depend on its call's rows; unset or blank: 1 at four ranks without drafts (no --drafter, or --no-drafts), else 0, and then, as with an explicit 0, the grouped kernels at every row count unless TF_INKLING2_EXL3_PROMPT_MUL1=1 (0116, 0117; at TP=2 with DSpark the verify windows' 8-row calls cost decode 8-14% for 2.5x prefill, 12-14) (12-13, full cand-4.0 at TP=4, fp8 KV: prefill 8K/32K 814/816 -> 1675/1584 tok/s, decode x1/x4 unchanged, WikiText NLL vs the nf8192 golden +0.548% vs +0.427%, a reorder-scale shift; +0.53 GiB a rank); 0: the 16-member grouped kernels, from 128 rows still the tiled ones if TF_INKLING2_EXL3_PROMPT_MUL1=1)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_MUL1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_EXL3_PROMPT_MUL1_ALL: mul1 expert calls of 16 rows or fewer take decode-shaped kernels, a warp a weight tile over all of K in the tiled kernels' order, so the tiled kernels' bits at the grouped decode kernel's warp count; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_STAGE_TIMES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, profiling only: prompt calls of 512 rows or more log each layer stage's summed time from timing events on the main stream; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXPERTS_WIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: mul1 expert calls keep 16-member items at every row count, not the wide kernel from 512 rows; unset or blank is 0: on GB10 the 16-member items are faster, prefill +66% on a 6-layer cut and +37..40% on the full model at TP=4 (8K 648 -> 885, 32K 633 -> 887 tok/s), decode and NLL bits unchanged)" },
+-- 
+2.53.0
+

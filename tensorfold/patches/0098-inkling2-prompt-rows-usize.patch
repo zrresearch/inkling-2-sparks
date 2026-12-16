@@ -1,0 +1,38 @@
+From 9161c131bfa9b65260a7539b7bdc920e5c0c9b7d Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:28:57 -0700
+Subject: [PATCH] 0098 inkling2 prompt_logprobs: m and k as usize (the comptime
+ lp_rows bound narrowed @min to u8; k * words wrapped, so rows past 256 words
+ were never downloaded)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 17738bd..8ee9c86 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -505,7 +505,7 @@ pub const Engine = struct {
+         const dev = try e.lpDev();
+         var r: usize = 0;
+         while (r < n) : (r += lp_rows) {
+-            const m = @min(lp_rows, n - r);
++            const m: usize = @min(lp_rows, n - r); // usize: @min with the comptime lp_rows narrows to u8, and k * words wrapped
+             try f.headRows(f.b.normed + r * h * 2, m, lg);
+             try ops.tobf(&e.m.ops, e.stream, lg, m, nv, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, nv);
+             try e.smp.gatherFull(e.stream, e.exchange, e.spans, sh.rank, m);
+@@ -515,7 +515,7 @@ pub const Engine = struct {
+                 continue;
+             };
+             const p0 = at + r;
+-            const k = @min(m, ids.len -| (p0 + 1)); // rows whose next token is in the prompt
++            const k: usize = @min(m, ids.len -| (p0 + 1)); // rows whose next token is in the prompt
+             if (k == 0) {
+                 try e.stream.synchronize();
+                 try e.gathered();
+-- 
+2.53.0
+

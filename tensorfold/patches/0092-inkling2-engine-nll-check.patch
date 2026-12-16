@@ -1,0 +1,169 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3965828..4c391b8 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -462,6 +462,24 @@ pub const Engine = struct {
+         return t[0];
+     }
+ 
++    /// The bound slot's prompt rows [start, start + rows) as one prompt pass on `bx` (a shape of its own with
++    /// logit_rows 0), every row's logits kept in bx.logits (this rank's vocab columns): tf-inkling2-engine's nll check.
++    /// The slot's state advances as prefillChunk's does; nothing is drawn.
++    pub fn prefillRowsLogits(e: *Engine, ids: []const u32, start: usize, rows: usize, bx: *fw.Buffers, shape: fw.Shape) !void {
++        const st = &e.st.?;
++        if (ids.len == 0 or ids.len + window_rows >= e.capacity) return error.PromptTooLong;
++        if (start >= ids.len or rows == 0 or rows > shape.rows) return error.BadChunk;
++        if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
++        e.states.overwrite(e.slot, start);
++        const end = @min(ids.len, start + rows);
++        try st.ensurePages(e.slot, end + window_rows, &e.states);
++        try st.syncPageTable(e.stream);
++        var f = e.forward(bx, shape);
++        const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[start..end]) }};
++        e.gen += 1;
++        try f.run(st, &item);
++    }
++
+     /// Redraw the bound slot's first token from its saved prompt logits under rank 0's grammar mask (`bits`).
+     pub fn redrawFirst(e: *Engine, first: u64, bits: u64, words: usize) !u32 {
+         const pl = e.prompt_logits orelse return error.Inkling2NoSlot;
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index c9df42b..b01bbc0 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -4,6 +4,8 @@ const cuda = @import("cuda");
+ const ink = @import("inkling2");
+ 
+ const usage = "usage: tf-inkling2-engine graphs|greedy|passes <model dir> <ids.json> <out dir> [context] [new]\n" ++
++    "  nll: each text one prompt (passes of [new] rows, default 2048), every row's logits: nll.json = [[logprob of the\n" ++
++    "       next prompt token, top-1 id], ...] over the texts in order (nll.py's format; ranks combine exactly in fp64)\n" ++
+     "  passes: each text prefilled in passes of 2048..1 rows, its last prompt rows fed as decode rows, and a negative\n" ++
+     "          control (one prompt token changed); then `new` decode rows teacher-forced with the 2048-pass arm's\n" ++
+     "          greedy tokens; every arm's logits must equal the 2048 arm's bit for bit (the control must differ)\n" ++
+@@ -24,7 +26,8 @@ pub fn main(init: std.process.Init) !u8 {
+     }
+     const graphs = std.mem.eql(u8, args[1], "graphs");
+     const passes = std.mem.eql(u8, args[1], "passes");
+-    if (!graphs and !passes and !std.mem.eql(u8, args[1], "greedy")) {
++    const nll = std.mem.eql(u8, args[1], "nll");
++    if (!graphs and !passes and !nll and !std.mem.eql(u8, args[1], "greedy")) {
+         std.debug.print("{s}", .{usage});
+         return 2;
+     }
+@@ -63,6 +66,42 @@ pub fn main(init: std.process.Init) !u8 {
+     var out = try std.Io.Dir.cwd().openDir(io, args[4], .{});
+     defer out.close(io);
+     const r0 = place.rank == 0;
++    if (nll) {
++        e.graphs.settings.on = false;
++        const prow = @min(if (args.len > 6) new else ink.engine.prompt_rows, e.pass_rows);
++        var shape = e.shape_p;
++        shape.rows = prow;
++        shape.logit_rows = 0;
++        var bx = try ink.forward.Buffers.init(gpa, &driver, &e.w, shape, null);
++        defer bx.deinit();
++        var json: std.ArrayList(u8) = .empty;
++        try json.appendSlice(a, "[");
++        var count: usize = 0;
++        var sum_lp: f64 = 0;
++        for (list.items) |t| {
++            try e.bind(0);
++            e.begin(null);
++            var at: usize = 0;
++            while (at < t.ids.len) : (at += prow) {
++                const rows = @min(prow, t.ids.len - at);
++                try e.prefillRowsLogits(t.ids, at, rows, &bx, shape);
++                try e.stream.synchronize();
++                const recs = try nllRows(e, a, &bx, t.ids, at, rows, group);
++                if (r0) for (recs) |rc| {
++                    try json.print(a, "{s}[{d}, {d}]", .{ if (count > 0) ", " else "", rc.lp, rc.top });
++                    count += 1;
++                    sum_lp += rc.lp;
++                };
++            }
++            if (r0) std.debug.print("{s}: {d} tokens\n", .{ t.name, t.ids.len });
++        }
++        try json.appendSlice(a, "]\n");
++        if (r0) {
++            try out.writeFile(io, .{ .sub_path = "nll.json", .data = json.items });
++            std.debug.print("nll: {d} positions, perplexity {d:.4} (passes of {d} rows)\n", .{ count, @exp(-sum_lp / @as(f64, @floatFromInt(count))), prow });
++        }
++        return 0;
++    }
+     if (passes) {
+         e.graphs.settings.on = false;
+         var bad: usize = 0;
+@@ -255,3 +294,73 @@ fn passesText(e: *ink.engine.Engine, a: std.mem.Allocator, ids: []const u32, n:
+     }
+     return .{ .bad = bad, .negctl_differs = neg };
+ }
++
++
++const NllRec = struct { lp: f64, top: u32 };
++
++/// Per row of a pass whose logits sit in bx.logits (this rank's vocab columns): the next prompt token's logprob and
++/// the top-1 id over the whole vocabulary. Each rank reduces its columns (max, sum of exp, its top-1, the target's
++/// logit when it holds it); the ranks all-gather those fp32 words and rank 0 combines them in fp64.
++fn nllRows(e: *ink.engine.Engine, a: std.mem.Allocator, bx: *ink.forward.Buffers, ids: []const u32, at: usize, rows: usize, group: ?cuda.tp_group.Group) ![]NllRec {
++    const sh = e.w.share;
++    const nv = sh.vocab.len();
++    const lo = sh.vocab.lo;
++    const real = @min(nv, @as(usize, e.c.real_vocab) -| lo);
++    const lg = try a.alloc(f32, rows * nv);
++    try bx.logits.download(0, std.mem.sliceAsBytes(lg));
++    const W = 5; // words a row: max, sum exp(x - max), top value, top id, target logit (-inf: not this rank's)
++    const mine = try a.alloc(f32, rows * W);
++    for (0..rows) |r| {
++        const x = lg[r * nv ..][0..real];
++        var m: f32 = -std.math.inf(f32);
++        var ti: usize = 0;
++        for (x, 0..) |v, j| if (v > m) {
++            m = v;
++            ti = j;
++        };
++        var sum: f64 = 0;
++        for (x) |v| sum += @exp(@as(f64, v) - m);
++        const p = at + r;
++        var tl: f32 = -std.math.inf(f32);
++        if (p + 1 < ids.len) {
++            const tgt = ids[p + 1];
++            if (tgt >= lo and tgt < lo + real) tl = x[tgt - lo];
++        }
++        mine[r * W ..][0..W].* = .{ m, @floatCast(sum), m, @floatFromInt(lo + ti), tl };
++    }
++    const world = sh.world;
++    var all = mine;
++    if (world > 1) {
++        var dm = try cuda.DeviceBuffer.alloc(e.d, rows * W * 4);
++        defer dm.free();
++        var da = try cuda.DeviceBuffer.alloc(e.d, world * rows * W * 4);
++        defer da.free();
++        try dm.upload(0, std.mem.sliceAsBytes(mine));
++        try group.?.allGather(e.stream, dm.ptr, da.ptr, rows * W * 4);
++        try e.stream.synchronize();
++        all = try a.alloc(f32, world * rows * W);
++        try da.download(0, std.mem.sliceAsBytes(all));
++    }
++    var out: std.ArrayList(NllRec) = .empty;
++    for (0..rows) |r| {
++        if (at + r + 1 >= ids.len) continue; // the last prompt row predicts nothing in the text
++        var mm: f64 = -std.math.inf(f64);
++        for (0..world) |q| mm = @max(mm, @as(f64, all[(q * rows + r) * W]));
++        var ss: f64 = 0;
++        var top: u32 = 0;
++        var tv: f64 = -std.math.inf(f64);
++        var tl: f64 = -std.math.inf(f64);
++        for (0..world) |q| {
++            const w = all[(q * rows + r) * W ..][0..W];
++            ss += @as(f64, w[1]) * @exp(@as(f64, w[0]) - mm);
++            const id: u32 = @intFromFloat(w[3]);
++            if (w[2] > tv or (w[2] == tv and id < top)) {
++                tv = w[2];
++                top = id;
++            }
++            if (w[4] != -std.math.inf(f32)) tl = w[4];
++        }
++        try out.append(a, .{ .lp = tl - (mm + @log(ss)), .top = top });
++    }
++    return out.items;
++}

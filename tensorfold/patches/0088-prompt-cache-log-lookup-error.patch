@@ -1,0 +1,20 @@
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index b9c188c..f228d6f 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -89,7 +89,14 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+ /// The job's kept state looked up: its entry borrowed, its marks and promise planned from what it resumes.
+ fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
+     const store = h.cache.?;
+-    const l = @import("lane_cache_queue.zig").lookup(h, job) catch return .{};
++    const l = @import("lane_cache_queue.zig").lookup(h, job) catch |err| {
++        store.counts.failed += 1;
++        const n = store.counts.failed;
++        if (n <= 8 or (n & (n - 1)) == 0) {
++            std.log.warn("prompt cache: lookup failed ({s}) for {d}-token prompt (failed {d}); running without cache reuse", .{ @errorName(err), job.request.prompt.len, n });
++        }
++        return .{};
++    };
+     job.entry = l.entry;
+     job.kept0 = store.counts.kept;
+     job.marks = l.marks;

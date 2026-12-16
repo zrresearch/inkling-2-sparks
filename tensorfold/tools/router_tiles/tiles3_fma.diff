@@ -1,0 +1,145 @@
+diff --git a/zig/kernels/cuda/inkling2/rows.cu b/zig/kernels/cuda/inkling2/rows.cu
+index 1b9306e..fd2b99c 100644
+--- a/zig/kernels/cuda/inkling2/rows.cu
++++ b/zig/kernels/cuda/inkling2/rows.cu
+@@ -180,3 +180,140 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_ink2_rowdot_tiles2(const
+                                                                           int C, int act, int out_bf16) {
+     ink2r::rowdot2<8, 8, 4>(x, W, out, rows, J, C, act, out_bf16);
+ }
++
++// TF_INKLING2_ROUTER_FMA: tf_ink2_rowdot_tiles2 with __fmaf_rn in place of __fmul_rn then __fadd_rn. A bf16 x bf16
++// product has at most 16 significant bits, so when it lies in fp32's normal range the fmul is exact and the fma rounds
++// the same sum once: the same bits. The guard: every nonzero x and w a block reads has a bf16 exponent within 2^-63 ..
++// 2^63 (so every product lies within 2^-126 .. 2^127; zeros give exact zeros either way). A block that sees any
++// other value (subnormal, huge, inf, nan) throws its fma sums away and runs tiles2's fmul + fadd loop. Same smem tile,
++// lane order and xor tree.
++namespace ink2r {
++// nonzero and outside [2^-63, 2^63], for both bf16 halves of a word
++__device__ __forceinline__ bool offRange2(uint32_t u) {
++    const uint32_t lo = u & 0xffffu, hi = u >> 16;
++    const uint32_t el = (lo >> 7) & 0xffu, eh = (hi >> 7) & 0xffu;
++    return ((lo & 0x7fffu) != 0u && el - 64u > 126u) || ((hi & 0x7fffu) != 0u && eh - 64u > 126u);
++}
++
++template <int R, int J, int WR, bool FMA>
++__device__ __forceinline__ bool rowdot3(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, float* __restrict__ out,
++                                        int rows, int nJ, int C, int act, int out_bf16, uint16_t* smem) {
++    constexpr int WJ = 8 / WR, BR = WR * R, BJ = WJ * J, T = BR + BJ;
++    uint16_t (*sm)[T][kCols2] = reinterpret_cast<uint16_t (*)[T][kCols2]>(smem);
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rg = warp % WR, og = warp / WR;
++    const int j0 = blockIdx.x * BJ, r0 = blockIdx.y * BR;
++    constexpr int L = (T * (kCols2 / 8) + 255) / 256;  // 16-byte copies a thread a stage
++    const uint16_t* gp[L];
++    unsigned sp[L];
++    bool gok[L];
++#pragma unroll
++    for (int k = 0; k < L; ++k) {
++        const int e = threadIdx.x + 256 * k, r = e / (kCols2 / 8), c = (e % (kCols2 / 8)) * 8;
++        const bool wrow = r >= BR;
++        const int src = wrow ? j0 + r - BR : r0 + r;
++        gok[k] = e < T * (kCols2 / 8) && src < (wrow ? nJ : rows);
++        gp[k] = (wrow ? W : x) + (gok[k] ? static_cast<size_t>(src) * C + c : 0);
++        sp[k] = static_cast<unsigned>(__cvta_generic_to_shared(&sm[0][e < T * (kCols2 / 8) ? r : 0][c]));
++    }
++    auto load = [&](int st, int c0) {
++#pragma unroll
++        for (int k = 0; k < L; ++k) {
++            if (T * (kCols2 / 8) % 256 != 0 && threadIdx.x + 256 * k >= T * (kCols2 / 8)) continue;
++            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sp[k] + st * T * kCols2 * 2),
++                         "l"(gp[k] + (gok[k] ? c0 : 0)), "r"(gok[k] ? 16 : 0));
++        }
++        commit();
++    };
++    float acc[R][J];
++#pragma unroll
++    for (int i = 0; i < R; ++i)
++#pragma unroll
++        for (int j = 0; j < J; ++j) acc[i][j] = 0.0f;
++    bool off = false;
++    const int n = C / kCols2;
++    load(0, 0);
++    for (int t = 0; t < n; ++t) {
++        if (t + 1 < n) load((t + 1) & 1, (t + 1) * kCols2); else commit();
++        wait1();
++        __syncthreads();
++        const int st = t & 1;
++        if constexpr (FMA) {
++            // this thread's share of the stage's words (rows past rows or nJ were zero-filled)
++            const uint32_t* wsm = reinterpret_cast<const uint32_t*>(&sm[st][0][0]);
++#pragma unroll
++            for (int q = threadIdx.x; q < T * kCols2 / 2; q += 256) off |= offRange2(wsm[q]);
++        }
++#pragma unroll
++        for (int m = 0; m < kCols2 / 32; ++m) {
++            const int c = m * 32 + lane;
++            float xv[R], wv[J];
++#pragma unroll
++            for (int i = 0; i < R; ++i) xv[i] = bf(sm[st][rg * R + i][c]);
++#pragma unroll
++            for (int j = 0; j < J; ++j) wv[j] = bf(sm[st][BR + og * J + j][c]);
++            if constexpr (FMA) {
++#pragma unroll
++                for (int i = 0; i < R; ++i)
++#pragma unroll
++                    for (int j = 0; j < J; ++j) acc[i][j] = __fmaf_rn(xv[i], wv[j], acc[i][j]);
++            } else {
++#pragma unroll
++                for (int i = 0; i < R; ++i)
++#pragma unroll
++                    for (int j = 0; j < J; ++j) acc[i][j] = __fadd_rn(acc[i][j], __fmul_rn(xv[i], wv[j]));
++            }
++        }
++        __syncthreads();
++    }
++    if constexpr (FMA) {
++        if (__syncthreads_or(off)) return false;   // the block reruns tiles2's loop; nothing written yet
++    }
++    constexpr int Q = (R * J + 31) / 32;
++    float mine[Q];
++#pragma unroll
++    for (int q = 0; q < R * J; ++q) {
++        float v = acc[q / J][q % J];
++        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++        if (lane == q % 32) mine[q / 32] = v;
++    }
++#pragma unroll
++    for (int k = 0; k < Q; ++k) {
++        const int q = k * 32 + lane;
++        if (q >= R * J) break;
++        const int row = r0 + rg * R + q / J, col = j0 + og * J + q % J;
++        if (row >= rows || col >= nJ) continue;
++        const float s = mine[k];
++        const float v = act == 1 ? 1.0f / (1.0f + expf(-s)) : s;
++        if (out_bf16)
++            reinterpret_cast<uint16_t*>(out)[static_cast<size_t>(row) * nJ + col] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
++        else
++            out[static_cast<size_t>(row) * nJ + col] = v;
++    }
++    return true;
++}
++}  // namespace ink2r
++
++// tf_ink2_rowdot_tiles2's bits and grid with fma sums under ink2r::offRange2's guard (TF_INKLING2_ROUTER_FMA).
++extern "C" __global__ void __launch_bounds__(256, 2) tf_ink2_rowdot_tiles3(const uint16_t* __restrict__ x,
++                                                                          const uint16_t* __restrict__ W,
++                                                                          float* __restrict__ out, int rows, int J,
++                                                                          int C, int act, int out_bf16) {
++    __shared__ __align__(16) uint16_t sm[2 * (32 + 16) * ink2r::kCols2];
++    if (!ink2r::rowdot3<8, 8, 4, true>(x, W, out, rows, J, C, act, out_bf16, sm)) {
++        ink2r::rowdot3<8, 8, 4, false>(x, W, out, rows, J, C, act, out_bf16, sm);
++    }
++}
++
++// Panel V5 S1 screen: tiles3 at larger register tiles (one CTA an SM), the same lane order and bits.
++#define TF_INK2_TILES3(NAME_, R_, J_, WR_, MINB_)                                                                          \
++    extern "C" __global__ void __launch_bounds__(256, MINB_) NAME_(const uint16_t* __restrict__ x,                        \
++            const uint16_t* __restrict__ W, float* __restrict__ out, int rows, int J, int C, int act, int out_bf16) {    \
++        __shared__ __align__(16) uint16_t sm[2 * ((WR_) * (R_) + (8 / (WR_)) * (J_)) * ink2r::kCols2];                   \
++        if (!ink2r::rowdot3<R_, J_, WR_, true>(x, W, out, rows, J, C, act, out_bf16, sm)) {                              \
++            ink2r::rowdot3<R_, J_, WR_, false>(x, W, out, rows, J, C, act, out_bf16, sm);                                 \
++        }                                                                                                                 \
++    }
++TF_INK2_TILES3(tf_ink2_t3_16_8_4, 16, 8, 4, 1)
++TF_INK2_TILES3(tf_ink2_t3_8_16_4, 8, 16, 4, 1)
++TF_INK2_TILES3(tf_ink2_t3_8_8_2, 8, 8, 2, 2)
++#undef TF_INK2_TILES3

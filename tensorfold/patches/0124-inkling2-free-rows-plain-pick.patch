@@ -1,0 +1,107 @@
+From b94c8db005ddf5c89dfa24ecd6313389837f9fa1 Mon Sep 17 00:00:00 2001
+From: umzcio <225459632+umzcio@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:30:00 -0700
+Subject: [PATCH 1/2] 0124 inkling2: a greedy row whose grammar mask allows
+ every token takes the plain pick too (Codex sign-off review of 0122-0123)
+
+0122 kept the plain fp32 pick only for wholly unmasked parts. A window that crosses the grammar's activation (a draft
+over the think end) masks its rows after the activation and gives the rows before it all bits set; as a part with a
+mask pointer those rows still took the bf16 pick, while the same position as a one-row verify before the activation
+(no mask) takes the fp32 pick: drafted != plain on a near tie. Part.free (rank 0; bit r = row r's mask allows every
+token, Lanes.freeRows) now sends such greedy rows to the same fp32 pick as unmasked parts. Masked rows, sampled rows and
+every non-structured path are unchanged; no collective changes (0122's gather already covers every row), so
+follow_protocol stays 4. Test: freeRows on the activation window of grammar.zig's 'rows before it are unconstrained'.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016zWwhsDyczWp9Rt7LjSTpe
+---
+ zig/src/families/inkling2/engine.zig | 10 +++++++---
+ zig/src/families/inkling2/lanes.zig  | 26 +++++++++++++++++++++++++-
+ 2 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index daf3692..d1d4bb3 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -39,7 +39,9 @@ fn promptParts(c: *const cfg.Config, capacity: usize) usize {
+ pub const Cancel = struct { ptr: ?*anyopaque, check: *const fn (?*anyopaque) bool };
+ 
+ /// One stream's window in a shared forward: its slot, its ids (the pending token), its draws, optional grammar mask.
+-pub const Part = struct { slot: u32, ids: []const u32, out: []u32, bits: u64 = 0, mask_words: usize = 0 };
++/// `free` (rank 0, structured verifies): bit r set = row r's grammar mask allows every token (a row before the grammar
++/// starts, in a window that crosses its activation); such a row takes the plain greedy pick as an unmasked part (0124).
++pub const Part = struct { slot: u32, ids: []const u32, out: []u32, bits: u64 = 0, mask_words: usize = 0, free: u8 = 0 };
+ 
+ /// A slot's request state: its sampling (null: greedy).
+ const Seq = struct { sampling: ?sampler.Sampling = null };
+@@ -841,7 +843,9 @@ pub const Engine = struct {
+     /// Structured output verify: every rank gathers all `rows` into `smp.full`; rank 0 masks grammar rows and draws all.
+     /// An unmasked greedy part keeps the plain draw's pick (fp32 top1 over the ranks' (value, id) pairs, as `draw`), so a
+     /// grammar request in the batch cannot change its neighbor's tokens: the bf16 row's argmax can differ on a near tie
+-    /// (0122, Codex sign-off review of 0120-0121). Every rank runs that top1 and its gather.
++    /// (0122, Codex sign-off review of 0120-0121). Every rank runs that top1 and its gather. So does a greedy row whose
++    /// mask allows every token (Part.free), so a window that crosses the grammar's activation picks its rows before it
++    /// as one-row verifies before the activation do (0124, Codex sign-off review of 0122-0123).
+     fn drawStructuredParts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
+         const st = &e.st.?;
+         const sh = e.w.share;
+@@ -883,7 +887,7 @@ pub const Engine = struct {
+         for (parts) |p| {
+             e.slot = p.slot;
+             @memcpy(p.out[0..p.ids.len], out_all[row..][0..p.ids.len]);
+-            if (p.bits == 0 and e.seqs[p.slot].sampling == null) for (0..p.ids.len) |k| {
++            if (e.seqs[p.slot].sampling == null) for (0..p.ids.len) |k| if (p.bits == 0 or (k < 8 and (p.free >> @intCast(k)) & 1 != 0)) {
+                 const r = row + k;
+                 var best: f32 = -std.math.inf(f32);
+                 var id: u32 = 0;
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 4bc8b16..48ff43f 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -53,6 +53,19 @@ pub const Lanes = struct {
+         self.x.deinit();
+     }
+ 
++    /// Rows (bit r = row r, up to 8) whose grammar mask allows every token: all words set (0124).
++    fn freeRows(masks: []const u32, rows: usize) u8 {
++        if (masks.len == 0 or rows == 0 or masks.len % rows != 0) return 0;
++        const words = masks.len / rows;
++        var free: u8 = 0;
++        for (0..@min(rows, 8)) |r| {
++            for (masks[r * words ..][0..words]) |w| {
++                if (w != std.math.maxInt(u32)) break;
++            } else free |= @as(u8, 1) << @intCast(r);
++        }
++        return free;
++    }
++
+     fn putBits(self: *Lanes, row: usize, rows: usize, masks: []const u32) !struct { dev: u64, words: usize } {
+         if (masks.len == 0) return .{ .dev = 0, .words = 0 };
+         if (rows == 0 or masks.len % rows != 0 or row + rows > engine.shared_rows) return error.InvalidGrammarMasks;
+@@ -394,7 +407,7 @@ pub const Lanes = struct {
+             for (w.positions, 0..) |p, r| if (p != pos + 1 + r) return error.PositionMismatch;
+             ids[k][0] = w.pending;
+             @memcpy(ids[k][1..rows], w.tokens);
+-            parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows], .bits = placed.dev, .mask_words = placed.words };
++            parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows], .bits = placed.dev, .mask_words = placed.words, .free = freeRows(w.masks, rows) };
+             row_off += rows;
+         }
+         var want_k: ?u8 = null; // the most alternatives a window's stream asks for (rows are cut to each stream's)
+@@ -559,3 +572,14 @@ const costs = struct {
+         return &.{};
+     }
+ };
++
++test "freeRows: a window that crosses the grammar's activation frees its rows before it, not the masked ones (0124)" {
++    const all = std.math.maxInt(u32);
++    // three rows of two words: row 0 before the activation (every token), rows 1 and 2 masked (as grammar.zig's
++    // "rows before it are unconstrained" window)
++    try std.testing.expectEqual(@as(u8, 0b001), Lanes.freeRows(&.{ all, all, 1 << 5, 0, 1 << 2, 0 }, 3));
++    try std.testing.expectEqual(@as(u8, 0), Lanes.freeRows(&.{}, 3));
++    try std.testing.expectEqual(@as(u8, 0b11), Lanes.freeRows(&.{ all, all }, 2));
++    // one bit missing anywhere in a row keeps it masked
++    try std.testing.expectEqual(@as(u8, 0b10), Lanes.freeRows(&.{ all, all - 1, all, all }, 2));
++}
+-- 
+2.53.0
+

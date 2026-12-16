@@ -1,0 +1,140 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 39dae28..ddc2f73 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -248,6 +248,11 @@ pub const Engine = struct {
+         return fw.slotBytes(&e.c, e.shape_d) + rows + e.backupSlotBytes() + if (e.taps_on) window_rows * fw.tapRowBytes(&e.c) else 0;
+     }
+ 
++    /// Fixed bytes of the shared paged global int4 KV pool allocated once on this rank in reserve() (0 when unpooled).
++    pub fn poolBytes(e: *const Engine) u64 {
++        return fw.poolBytes(&e.c, e.shape_d);
++    }
++
+     fn backupSlotBytes(e: *const Engine) usize {
+         return @as(usize, e.c.layers) * 3 * (2 * e.hist.kvw + 2 * e.hist.hidden) * 4;
+     }
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 9d2125b..268c8f1 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -363,19 +363,28 @@ pub fn globalPoolTokens() usize {
+     return @import("sys").environment.read(u32, "TF_INKLING2_GLOBAL_POOL_TOKENS", 0) catch 0;
+ }
+ 
++/// Fixed bytes of the shared paged global int4 KV pool allocated once across all streams (0 when unpooled).
++pub fn poolBytes(c: *const cfg.Config, s: Shape) u64 {
++    const pool = if (s.kv4) globalPoolTokens() else 0;
++    if (pool == 0) return 0;
++    const pool_pages = (pool + page_tokens - 1) / page_tokens;
++    const pool_ring = pool_pages * page_tokens;
++    const per_layer = 2 * @as(u64, pool_ring) * s.kv * (kernels.code4_bytes + kernels.scale4_bytes);
++    var total: u64 = 0;
++    for (0..c.layers) |i| if (c.layer[i] == .global) {
++        total += per_layer;
++    };
++    return total;
++}
++
+ /// Bytes of one cache slot of a stream: K and V rings a layer plus four conv states (the per-stream cost).
++/// When the paged global int4 KV pool is on, global layers share one fixed pool (poolBytes), so they add no per-stream KV.
+ pub fn slotBytes(c: *const cfg.Config, s: Shape) u64 {
+     const pool = if (s.kv4) globalPoolTokens() else 0;
+     var total: u64 = 0;
+     for (0..c.layers) |i| {
+         const l = s.layer(c, i);
+-        if (pool > 0 and c.layer[i] == .global) {
+-            // Amortize the fixed pooled global KV across 4 concurrent streams for admission accounting.
+-            const pool_pages = (pool + page_tokens - 1) / page_tokens;
+-            const pool_ring = pool_pages * page_tokens;
+-            const per_rank_global = 2 * @as(u64, pool_ring) * s.kv * (kernels.code4_bytes + kernels.scale4_bytes);
+-            total += per_rank_global / 4;
+-        } else {
++        if (!(pool > 0 and c.layer[i] == .global)) {
+             total += 2 * @as(u64, if (s.kv4) l.cacheBytes4(s.kv) else if (s.kv8) l.cacheBytes8(s.kv) else l.cacheBytes(s.kv));
+         }
+         total += 2 * 3 * @as(u64, s.kv) * c.head_dim * 4 + 2 * 3 * @as(u64, c.hidden) * 4;
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 69d0586..1a11924 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -49,6 +49,7 @@ pub const Loaded = struct {
+     facts: lanes.Model,
+     rows: u32,
+     stream_bytes: usize,
++    pool_bytes: u64 = 0, // fixed shared KV pool allocated once in reserve(), independent of --parallel
+     free_streams: u32 = 0, // every slot's caches are made by `reserve`, after admission
+     ctx: *anyopaque,
+     deinit: *const fn (*anyopaque) void,
+@@ -195,6 +196,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .facts = own.lanes.facts(),
+         .rows = ink_lanes.max_rows,
+         .stream_bytes = own.e.seqBytes(),
++        .pool_bytes = own.e.poolBytes(),
+         .ctx = own,
+         .deinit = close,
+         .reserve = reserveFn,
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 82fcbef..5289647 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -365,7 +365,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     const free = loaded.free_streams;
+     var counted = try @import("cuda_streams.zig").count(F, a, loaded, o, .{ .room = room, .model = model, .reserve = after.reserve, .low = low, .window = window, .stream_bytes = served.stream_bytes, .host_cache = host_cache, .host_budget = staging_budget, .share = share }, problem) orelse return null;
+     const streams = counted.streams;
+-    const held = served.stream_bytes * (streams -| free);
++    const held = served.stream_bytes * (streams -| free) + counted.extra_device;
+     const cache_room = @import("cuda_streams.zig").cacheRoom(room, served.stream_bytes, free, counted);
+     const final_host_budget = if (host_cache and @hasDecl(F, "snap_save")) budget.hostCacheBytes(a, io, o.prompt_cache_gib, cache_room.room, cache_room.streams, after.unified) else 0;
+     const layout = counted.layout;
+diff --git a/zig/src/native/cuda_streams.zig b/zig/src/native/cuda_streams.zig
+index ef733ad..7547b8a 100644
+--- a/zig/src/native/cuda_streams.zig
++++ b/zig/src/native/cuda_streams.zig
+@@ -85,11 +85,24 @@ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Bu
+         };
+         return .{ .streams = o.lanes, .paged = null, .layout = null, .ledger = p };
+     }
+-    const streams = budget.admit(grow, b.stream_bytes, free, o.lanes, o.lanes_fixed) catch |e| {
++    const fixed_pool: u64 = if (@hasField(@TypeOf(loaded), "pool_bytes")) loaded.pool_bytes else 0;
++    const grow_avail: u64 = grow -| fixed_pool;
++    if (fixed_pool > grow and free == 0) {
++        problem.* = try std.fmt.allocPrint(a, no_stream, .{
++            b.window,
++            toGib(fixed_pool +| b.stream_bytes),
++            toGib(b.room),
++            toGib(b.model),
++            toGib(b.reserve),
++            b.low,
++        });
++        return null;
++    }
++    const streams = budget.admit(grow_avail, b.stream_bytes, free, o.lanes, o.lanes_fixed) catch |e| {
+         problem.* = switch (e) {
+             error.NoStream => try std.fmt.allocPrint(a, no_stream, .{
+                 b.window,
+-                toGib(b.stream_bytes),
++                toGib(fixed_pool +| b.stream_bytes),
+                 toGib(b.room),
+                 toGib(b.model),
+                 toGib(b.reserve),
+@@ -97,16 +110,16 @@ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Bu
+             }),
+             error.TooMany => try std.fmt.allocPrint(a, too_many, .{
+                 o.lanes,
+-                toGib(b.stream_bytes * (o.lanes -| free)),
++                toGib(fixed_pool +| b.stream_bytes * (o.lanes -| free)),
+                 b.window,
+                 toGib(b.room),
+                 b.low,
+-                free + grow / b.stream_bytes,
++                free + if (b.stream_bytes > 0) grow_avail / b.stream_bytes else 0,
+             }),
+         };
+         return null;
+     };
+-    return .{ .streams = streams, .paged = null, .layout = null };
++    return .{ .streams = streams, .paged = null, .layout = null, .extra_device = fixed_pool };
+ }
+ 
+ test "TF_KV_SHARE makes the whole cache pool pages and opens on a cache, unless the family keeps copies in slots (GLM)" {
